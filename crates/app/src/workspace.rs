@@ -1,0 +1,909 @@
+use crate::theme;
+use ars_core::{
+    Event, append,
+    audio::Recording,
+    llm::{self, Provider},
+    models::{self, Progress},
+    project::{self, Project, Stage},
+    speech::Engine,
+};
+use gpui_kit::{
+    component::{
+        ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+        TitleBar,
+        button::{Button, ButtonVariants as _},
+        input::{InputEvent, Textarea, TextareaState},
+    },
+    prelude::FluentBuilder as _,
+    *,
+};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+actions!(ars, [ToggleRecording, Polish, NewProject, ToggleSidebar]);
+
+const BARS: usize = 36;
+const PAGE_WIDTH: Pixels = px(720.);
+
+pub fn bind_keys(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    let [record, polish, new, sidebar] = ["cmd-r", "cmd-l", "cmd-n", "cmd-b"];
+    #[cfg(not(target_os = "macos"))]
+    let [record, polish, new, sidebar] = ["ctrl-r", "ctrl-l", "ctrl-n", "ctrl-b"];
+    cx.bind_keys([
+        KeyBinding::new(record, ToggleRecording, None),
+        KeyBinding::new(polish, Polish, None),
+        KeyBinding::new(new, NewProject, None),
+        KeyBinding::new(sidebar, ToggleSidebar, None),
+    ]);
+}
+
+enum Phase {
+    /// Preparando o modelo de fala.
+    Loading(Option<Progress>),
+    /// O modelo não carregou; dá para ler e lapidar, mas não gravar.
+    Unavailable,
+    Ready,
+    Recording {
+        recording: Recording,
+        started: Instant,
+    },
+    /// Microfone fechado, transcrevendo o que falta.
+    Finishing,
+}
+
+pub struct Workspace {
+    root: PathBuf,
+    projects: Vec<Project>,
+    current: Option<Project>,
+    stage: Stage,
+    editor: Entity<TextareaState>,
+    unsaved: bool,
+    save_task: Option<Task<()>>,
+
+    engine: Option<Arc<Engine>>,
+    phase: Phase,
+    live_text: String,
+    live_partial: String,
+    live_scroll: ScrollHandle,
+    levels: VecDeque<f32>,
+
+    provider: Provider,
+    /// Pasta do projeto sendo lapidado; o usuário pode abrir outro enquanto espera.
+    polishing: Option<PathBuf>,
+    notice: Option<String>,
+    sidebar_open: bool,
+    focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Workspace {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let editor = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true));
+        let edited = cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.schedule_save(cx);
+            }
+        });
+        let quitting = cx.on_app_quit(|this, cx| {
+            this.flush(cx);
+            async {}
+        });
+        let (root, notice) = match project::default_root() {
+            Ok(root) => (root, None),
+            Err(error) => (PathBuf::from("Ars et Labor"), Some(error.to_string())),
+        };
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let mut this = Self {
+            projects: project::list(&root),
+            root,
+            current: None,
+            stage: Stage::Transcript,
+            editor,
+            unsaved: false,
+            save_task: None,
+            engine: None,
+            phase: Phase::Loading(None),
+            live_text: String::new(),
+            live_partial: String::new(),
+            live_scroll: ScrollHandle::new(),
+            levels: VecDeque::from(vec![0.0; BARS]),
+            provider: Provider::Claude,
+            polishing: None,
+            notice,
+            sidebar_open: true,
+            focus,
+            _subscriptions: vec![edited, quitting],
+        };
+        this.load_engine(cx);
+        this
+    }
+
+    fn load_engine(&mut self, cx: &mut Context<Self>) {
+        self.phase = Phase::Loading(None);
+        let (tx, rx) = async_channel::unbounded();
+        let work = cx.background_spawn(async move {
+            let paths = models::ensure(&models::default_dir()?, |p| {
+                let _ = tx.try_send(p);
+            })?;
+            Engine::load(&paths)
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok(progress) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.phase = Phase::Loading(Some(progress));
+                    cx.notify();
+                });
+            }
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(engine) => {
+                        this.engine = Some(Arc::new(engine));
+                        this.phase = Phase::Ready;
+                    }
+                    Err(error) => {
+                        this.phase = Phase::Unavailable;
+                        this.notice = Some(format!("{error:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn is_live(&self) -> bool {
+        matches!(self.phase, Phase::Recording { .. } | Phase::Finishing)
+    }
+
+    // --- Salvamento -------------------------------------------------------------------------
+
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        self.unsaved = true;
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |this, cx| this.flush(cx));
+        }));
+    }
+
+    fn flush(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.unsaved)
+            && let Some(project) = &self.current
+        {
+            let text = self.editor.read(cx).value();
+            let result = project.write(self.stage, &text);
+            self.report(result, cx);
+        }
+    }
+
+    fn report<T>(&mut self, result: anyhow::Result<T>, cx: &mut Context<Self>) -> Option<T> {
+        result
+            .map_err(|error| {
+                self.notice = Some(format!("{error:#}"));
+                cx.notify();
+            })
+            .ok()
+    }
+
+    // --- Projetos ---------------------------------------------------------------------------
+
+    fn show(
+        &mut self,
+        project: Option<Project>,
+        stage: Stage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush(cx);
+        let text = match &project {
+            Some(project) => match project.read(stage) {
+                Ok(text) => text,
+                // Sem abrir: um editor vazio aqui acabaria sobrescrevendo o arquivo.
+                Err(error) => {
+                    self.notice = Some(format!("{error:#}"));
+                    cx.notify();
+                    return;
+                }
+            },
+            None => String::new(),
+        };
+        self.current = project;
+        self.stage = stage;
+        self.editor
+            .update(cx, |editor, cx| editor.set_value(text, window, cx));
+        cx.notify();
+    }
+
+    fn open(&mut self, project: Project, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_live() {
+            return;
+        }
+        self.notice = None;
+        let stage = if project.has(Stage::Polished) {
+            Stage::Polished
+        } else {
+            Stage::Transcript
+        };
+        self.show(Some(project), stage, window, cx);
+    }
+
+    fn new_project(&mut self, _: &NewProject, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_live() {
+            self.notice = None;
+            self.show(None, Stage::Transcript, window, cx);
+            self.focus.focus(window, cx);
+        }
+    }
+
+    /// Atualiza a cópia em disco, na lista e a aberta.
+    fn update_project(
+        &mut self,
+        dir: &std::path::Path,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Project) -> anyhow::Result<()>,
+    ) {
+        let Some(project) = self.projects.iter_mut().find(|p| p.dir() == dir) else {
+            return;
+        };
+        let result = change(project);
+        let project = project.clone();
+        if self.current.as_ref().is_some_and(|c| c.dir() == dir) {
+            self.current = Some(project);
+        }
+        self.report(result, cx);
+        cx.notify();
+    }
+
+    // --- Gravação ---------------------------------------------------------------------------
+
+    fn toggle_recording(
+        &mut self,
+        _: &ToggleRecording,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match std::mem::replace(&mut self.phase, Phase::Finishing) {
+            Phase::Recording { recording, .. } => recording.stop(),
+            Phase::Ready => {
+                self.phase = Phase::Ready;
+                let started = self.start_recording(window, cx);
+                self.report(started, cx);
+            }
+            Phase::Unavailable => self.load_engine(cx),
+            other => self.phase = other,
+        }
+        cx.notify();
+    }
+
+    fn start_recording(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let Some(engine) = self.engine.clone() else {
+            return Ok(());
+        };
+        self.notice = None;
+        self.flush(cx);
+        let project = match &self.current {
+            Some(project) => project.clone(),
+            None => Project::create(&self.root)?,
+        };
+        let text = project.read(Stage::Transcript)?;
+
+        let (tx, rx) = async_channel::unbounded();
+        let sink = Arc::new(move |event| drop(tx.try_send(event)));
+        let recording = match Recording::start(project.next_audio(), engine, sink) {
+            Ok(recording) => recording,
+            Err(error) => {
+                project.remove_if_empty();
+                return Err(error);
+            }
+        };
+        if self.current.is_none() {
+            self.projects.insert(0, project.clone());
+        }
+        self.show(Some(project), Stage::Transcript, window, cx);
+        self.live_text = text;
+        self.live_partial.clear();
+        self.live_scroll.scroll_to_bottom();
+        self.phase = Phase::Recording {
+            recording,
+            started: Instant::now(),
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                if this
+                    .update_in(cx, |this, window, cx| this.on_event(event, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn on_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.current.clone() else {
+            return;
+        };
+        match event {
+            Event::Level(level) => {
+                self.levels.pop_front();
+                self.levels.push_back(level);
+            }
+            Event::Partial(text) => {
+                self.live_partial = text;
+                self.live_scroll.scroll_to_bottom();
+            }
+            Event::Final { text, pause } => {
+                self.live_partial.clear();
+                append(&mut self.live_text, &text, pause);
+                self.live_scroll.scroll_to_bottom();
+                // Salva a cada frase: se o app cair, só a frase atual se perde.
+                let saved = project.write(Stage::Transcript, &self.live_text);
+                self.report(saved, cx);
+                if !project.has_title() {
+                    let title = project::title_from(&self.live_text);
+                    self.update_project(project.dir(), cx, |p| p.set_title(&title));
+                }
+            }
+            Event::Error(error) => {
+                self.notice = Some(error);
+                self.phase = Phase::Finishing; // descarta a captura
+            }
+            Event::Done { seconds } => {
+                self.phase = Phase::Ready;
+                self.live_partial.clear();
+                self.levels.iter_mut().for_each(|l| *l = 0.0);
+                self.update_project(project.dir(), cx, |p| p.add_seconds(seconds));
+                if self.live_text.is_empty() && self.notice.is_none() {
+                    self.notice =
+                        Some("Não ouvi nenhuma fala. O áudio foi salvo mesmo assim.".into());
+                }
+                let project = self.current.clone();
+                self.show(project, Stage::Transcript, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    // --- LLM --------------------------------------------------------------------------------
+
+    fn can_polish(&self, cx: &App) -> bool {
+        self.polishing.is_none()
+            && !self.is_live()
+            && self.current.as_ref().is_some_and(|project| {
+                if self.stage == Stage::Transcript {
+                    !self.editor.read(cx).value().trim().is_empty()
+                } else {
+                    project.has(Stage::Transcript)
+                }
+            })
+    }
+
+    /// Lapida a transcrição original, nunca uma versão já lapidada.
+    fn polish(&mut self, _: &Polish, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_polish(cx) {
+            return;
+        }
+        self.flush(cx);
+        let Some(project) = self.current.clone() else {
+            return;
+        };
+        let Some(transcript) = self.report(project.read(Stage::Transcript), cx) else {
+            return;
+        };
+        let dir = project.dir().to_path_buf();
+        let provider = self.provider;
+        self.notice = None;
+        self.polishing = Some(dir.clone());
+        let work = cx.background_spawn(async move { llm::polish(provider, &transcript) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.polishing = None;
+                cx.notify();
+                let Some(polished) = this.report(result, cx) else {
+                    return;
+                };
+                let is_open = this.current.as_ref().is_some_and(|c| c.dir() == dir);
+                if is_open {
+                    this.flush(cx); // antes de escrever, para não sobrescrever o resultado
+                }
+                let saved = project
+                    .back_up(Stage::Polished)
+                    .and_then(|_| project.write(Stage::Polished, &polished.text));
+                if this.report(saved, cx).is_none() {
+                    return;
+                }
+                if let Some(title) = polished.title {
+                    this.update_project(&dir, cx, |p| p.set_title(&title));
+                }
+                if is_open && !this.is_live() {
+                    let project = this.current.clone();
+                    this.show(project, Stage::Polished, window, cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        let text = self.editor.read(cx).value().to_string();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    // --- Desenho ----------------------------------------------------------------------------
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        TitleBar::new().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("sidebar")
+                        .ghost()
+                        .small()
+                        .icon(IconName::PanelLeft)
+                        .tooltip("Projetos (Ctrl+B)")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sidebar_open = !this.sidebar_open;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Ars et Labor"),
+                ),
+        )
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let live = self.is_live();
+        let open_dir = self.current.as_ref().map(|p| p.dir().to_path_buf());
+        div()
+            .w(px(248.))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.sidebar_border)
+            .child(
+                div().p_3().child(
+                    Button::new("new")
+                        .ghost()
+                        .w_full()
+                        .icon(IconName::Plus)
+                        .label("Novo projeto")
+                        .disabled(live)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.new_project(&NewProject, window, cx)
+                        })),
+                ),
+            )
+            .child(
+                div()
+                    .id("projects")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_3()
+                    .pb_3()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(self.projects.iter().enumerate().map(|(i, project)| {
+                        let selected = open_dir.as_deref() == Some(project.dir());
+                        let target = project.clone();
+                        div()
+                            .id(("project", i))
+                            .flex_none()
+                            .px_3()
+                            .py_2()
+                            .rounded(theme.radius)
+                            .when(selected, |d| d.bg(theme.accent))
+                            .when(live && !selected, |d| d.opacity(0.45))
+                            .when(!live, |d| d.cursor_pointer().hover(|s| s.bg(theme.accent)))
+                            .child(div().text_sm().truncate().child(project.title().to_owned()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(project.subtitle()),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open(target.clone(), window, cx)
+                            }))
+                    })),
+            )
+    }
+
+    /// Título, etapas e ações do projeto aberto.
+    fn render_header(&self, project: &Project, cx: &mut Context<Self>) -> impl IntoElement {
+        let live = self.is_live();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(project.title().to_owned()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(
+                        Stage::ALL
+                            .into_iter()
+                            .filter(|&s| s == Stage::Transcript || project.has(s))
+                            .map(|stage| {
+                                Button::new(stage.label())
+                                    .ghost()
+                                    .small()
+                                    .label(stage.label())
+                                    .selected(stage == self.stage)
+                                    .disabled(live)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let project = this.current.clone();
+                                        this.show(project, stage, window, cx);
+                                    }))
+                            }),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("copy")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Copy)
+                            .tooltip("Copiar texto")
+                            .disabled(live)
+                            .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
+                    )
+                    .child(
+                        Button::new("folder")
+                            .ghost()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .tooltip("Abrir pasta do projeto")
+                            .on_click({
+                                let dir = project.dir().to_path_buf();
+                                move |_, _, cx| cx.open_with_system(&dir)
+                            }),
+                    ),
+            )
+    }
+
+    fn render_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let Some(project) = &self.current else {
+            let hint = match self.phase {
+                Phase::Loading(Some(_)) => {
+                    "Na primeira vez, o modelo de fala é baixado (cerca de 490 MB). Depois, tudo roda no seu computador."
+                }
+                Phase::Unavailable => {
+                    "O modelo de fala não carregou. Clique no microfone para tentar de novo."
+                }
+                _ => "Grave e pense alto. A gente arruma depois.",
+            };
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .px_6()
+                .child(
+                    div()
+                        .text_3xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Comece falando"),
+                )
+                .child(
+                    div()
+                        .max_w(px(420.))
+                        .text_center()
+                        .text_color(theme.muted_foreground)
+                        .child(hint),
+                )
+                .into_any_element();
+        };
+
+        let body = if self.is_live() {
+            let mut paragraphs: Vec<&str> = self.live_text.split("\n\n").collect();
+            let last = paragraphs.pop().unwrap_or_default();
+            let partial = if last.is_empty() || self.live_partial.is_empty() {
+                self.live_partial.clone()
+            } else {
+                format!(" {}", self.live_partial)
+            };
+            let empty = last.is_empty() && partial.is_empty();
+            let range = last.len()..last.len() + partial.len();
+            div()
+                .id("live")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.live_scroll)
+                .text_lg()
+                .line_height(relative(1.7))
+                .flex()
+                .flex_col()
+                .gap_4()
+                .children(
+                    paragraphs
+                        .into_iter()
+                        .map(|p| div().flex_none().child(p.to_owned())),
+                )
+                .child(if empty {
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child("Ouvindo…")
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_none()
+                        .child(
+                            StyledText::new(format!("{last}{partial}")).with_highlights([(
+                                range,
+                                HighlightStyle::color(theme.muted_foreground),
+                            )]),
+                        )
+                        .into_any_element()
+                })
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .mx(px(-10.)) // desconta o recuo interno do Textarea e alinha com o título
+                .child(
+                    Textarea::new(&self.editor)
+                        .appearance(false)
+                        .bordered(false)
+                        .h(relative(1.))
+                        .text_lg()
+                        .line_height(relative(1.7)),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .max_w(PAGE_WIDTH)
+            .mx_auto()
+            .px_6()
+            .pt_6()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(self.render_header(project, cx))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_wave(&self, cx: &App) -> impl IntoElement {
+        let recording = matches!(self.phase, Phase::Recording { .. });
+        let color = if recording {
+            theme::recording()
+        } else {
+            cx.theme().border
+        };
+        div().flex().items_center().gap(px(2.)).h(px(32.)).children(
+            self.levels.iter().enumerate().map(|(i, level)| {
+                // Mais apagado à esquerda: o som "escorre" para o passado.
+                let age = 0.25 + 0.75 * i as f32 / BARS as f32;
+                div()
+                    .w(px(2.5))
+                    .h(px(3. + 29. * level.powf(1.8)))
+                    .rounded_full()
+                    .bg(color.opacity(age))
+            }),
+        )
+    }
+
+    fn render_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let (icon, tooltip, enabled) = match self.phase {
+            Phase::Loading(_) => (IconName::Mic, "Preparando o modelo de fala", false),
+            Phase::Unavailable => (
+                IconName::RefreshCw,
+                "Tentar carregar o modelo de novo",
+                true,
+            ),
+            Phase::Ready => (IconName::Mic, "Gravar (Ctrl+R)", true),
+            Phase::Recording { .. } => (IconName::Square, "Parar (Ctrl+R)", true),
+            Phase::Finishing => (IconName::Mic, "Terminando a transcrição", false),
+        };
+        let recording = matches!(self.phase, Phase::Recording { .. });
+        let status = match &self.phase {
+            Phase::Loading(Some(Progress::Downloading(f))) => format!("Baixando {:.0}%", f * 100.),
+            Phase::Loading(Some(Progress::Unpacking)) => "Descompactando…".into(),
+            Phase::Loading(None) => "Preparando…".into(),
+            Phase::Unavailable => "Sem modelo".into(),
+            Phase::Ready if self.current.is_some() => "Continuar".into(),
+            Phase::Ready => "Gravar".into(),
+            Phase::Recording { started, .. } => {
+                let s = started.elapsed().as_secs();
+                format!("{:02}:{:02}", s / 60, s % 60)
+            }
+            Phase::Finishing => "Terminando…".into(),
+        };
+        let button_color = if recording {
+            theme::recording()
+        } else {
+            theme.primary
+        };
+        let working = self.polishing.is_some();
+
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .pt_4()
+            .pb_6()
+            .children(self.notice.clone().map(|notice| {
+                div()
+                    .max_w(PAGE_WIDTH)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(theme.radius)
+                    .bg(theme.muted)
+                    .text_sm()
+                    .child(div().min_w_0().child(notice))
+                    .child(
+                        Button::new("dismiss")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip("Fechar aviso")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.notice = None;
+                                cx.notify();
+                            })),
+                    )
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .p_2()
+                    .pr_4()
+                    .rounded_full()
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_md()
+                    .child(
+                        div()
+                            .id("record")
+                            .size(px(44.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(button_color)
+                            .text_color(theme.primary_foreground)
+                            .when(recording, |d| d.text_color(gpui_kit::white()))
+                            .when(!enabled, |d| d.opacity(0.4))
+                            .when(enabled, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.opacity(0.88))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_recording(&ToggleRecording, window, cx)
+                                    }))
+                            })
+                            .role(Role::Button)
+                            .aria_label(tooltip)
+                            .child(Icon::new(icon).size_5()),
+                    )
+                    .child(self.render_wave(cx))
+                    .child(
+                        div()
+                            .min_w(px(76.))
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(status),
+                    )
+                    .when(self.current.is_some() && !self.is_live(), |dock| {
+                        dock.child(div().w(px(1.)).h_6().bg(theme.border))
+                            .child(
+                                Button::new("provider")
+                                    .ghost()
+                                    .small()
+                                    .label(self.provider.label())
+                                    .tooltip("Trocar entre Claude e ChatGPT")
+                                    .disabled(working)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.provider = match this.provider {
+                                            Provider::Claude => Provider::ChatGpt,
+                                            Provider::ChatGpt => Provider::Claude,
+                                        };
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("polish")
+                                    .primary()
+                                    .small()
+                                    .label(if working { "Lapidando…" } else { "Lapidar" })
+                                    .tooltip("Corrigir o ditado com a LLM (Ctrl+L)")
+                                    .loading(working)
+                                    .disabled(!self.can_polish(cx))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.polish(&Polish, window, cx)
+                                    })),
+                            )
+                    }),
+            )
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::toggle_recording))
+            .on_action(cx.listener(Self::polish))
+            .on_action(cx.listener(Self::new_project))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.sidebar_open = !this.sidebar_open;
+                cx.notify();
+            }))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(self.render_title_bar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .when(self.sidebar_open, |d| d.child(self.render_sidebar(cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(self.render_page(cx))
+                            .child(self.render_dock(cx)),
+                    ),
+            )
+    }
+}

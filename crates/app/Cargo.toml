@@ -1,0 +1,11 @@
+[package]
+name = "ars-et-labor"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ars-core = { path = "../core" }
+async-channel = "2"
+gpui-kit = "1.1"

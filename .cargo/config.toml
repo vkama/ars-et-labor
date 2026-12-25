@@ -1,0 +1,7 @@
+[build]
+# Os intermediários (vários GB) ficam fora da pasta do projeto, que pode estar no OneDrive.
+build-dir = "{cargo-cache-home}/build/{workspace-path-hash}"
+
+# As bibliotecas estáticas do sherpa-onnx para Windows usam o CRT estático (/MT).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
