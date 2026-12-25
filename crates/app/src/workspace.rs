@@ -1,7 +1,8 @@
 use crate::theme;
+use anyhow::Context as _;
 use ars_core::{
     Event, append,
-    audio::Recording,
+    audio::{Recording, Reprocessing},
     llm::{self, Provider},
     models::{self, Progress},
     project::{self, Project, Stage},
@@ -24,19 +25,30 @@ use std::{
     time::{Duration, Instant},
 };
 
-actions!(ars, [ToggleRecording, Polish, NewProject, ToggleSidebar]);
+actions!(
+    ars,
+    [
+        ToggleRecording,
+        Polish,
+        Reprocess,
+        NewProject,
+        ToggleSidebar
+    ]
+);
 
 const BARS: usize = 36;
 const PAGE_WIDTH: Pixels = px(720.);
 
 pub fn bind_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    let [record, polish, new, sidebar] = ["cmd-r", "cmd-l", "cmd-n", "cmd-b"];
+    let [record, polish, redo, new, sidebar] = ["cmd-r", "cmd-l", "cmd-shift-r", "cmd-n", "cmd-b"];
     #[cfg(not(target_os = "macos"))]
-    let [record, polish, new, sidebar] = ["ctrl-r", "ctrl-l", "ctrl-n", "ctrl-b"];
+    let [record, polish, redo, new, sidebar] =
+        ["ctrl-r", "ctrl-l", "ctrl-shift-r", "ctrl-n", "ctrl-b"];
     cx.bind_keys([
         KeyBinding::new(record, ToggleRecording, None),
         KeyBinding::new(polish, Polish, None),
+        KeyBinding::new(redo, Reprocess, None),
         KeyBinding::new(new, NewProject, None),
         KeyBinding::new(sidebar, ToggleSidebar, None),
     ]);
@@ -54,6 +66,23 @@ enum Phase {
     },
     /// Microfone fechado, transcrevendo o que falta.
     Finishing,
+    Reprocessing(Redo),
+}
+
+/// Transcrição sendo refeita. Nada vai para o disco até ela terminar bem.
+struct Redo {
+    job: Reprocessing,
+    background: String,
+    /// Fração do áudio já revisada.
+    done: f32,
+    /// Cancelada ou com erro: o texto atual fica como está.
+    abandoned: bool,
+}
+
+fn append_background(all: &mut String, text: &str, at: f32) {
+    let at = at as u32;
+    let line = format!("[{:02}:{:02}] {text}", at / 60, at % 60);
+    append(all, &line, f32::INFINITY);
 }
 
 pub struct Workspace {
@@ -67,10 +96,15 @@ pub struct Workspace {
 
     engine: Option<Arc<Engine>>,
     phase: Phase,
-    live_text: String,
+    /// Texto que já existia no projeto e blocos desta gravação, com a pausa antes de cada um.
+    live_base: String,
+    live_blocks: Vec<(String, f32)>,
     live_partial: String,
     live_scroll: ScrollHandle,
+    last_live_save: Instant,
     levels: VecDeque<f32>,
+    /// Preparo do modelo de revisão; `None` quando pronto ou indisponível.
+    reviewer: Option<Progress>,
 
     provider: Provider,
     /// Pasta do projeto sendo lapidado; o usuário pode abrir outro enquanto espera.
@@ -109,10 +143,13 @@ impl Workspace {
             save_task: None,
             engine: None,
             phase: Phase::Loading(None),
-            live_text: String::new(),
+            live_base: String::new(),
+            live_blocks: Vec::new(),
             live_partial: String::new(),
             live_scroll: ScrollHandle::new(),
+            last_live_save: Instant::now(),
             levels: VecDeque::from(vec![0.0; BARS]),
+            reviewer: None,
             provider: Provider::Claude,
             polishing: None,
             notice,
@@ -146,6 +183,7 @@ impl Workspace {
                     Ok(engine) => {
                         this.engine = Some(Arc::new(engine));
                         this.phase = Phase::Ready;
+                        this.load_reviewer(cx);
                     }
                     Err(error) => {
                         this.phase = Phase::Unavailable;
@@ -158,8 +196,59 @@ impl Workspace {
         .detach();
     }
 
+    /// Em segundo plano: dá para gravar enquanto o modelo de revisão baixa e carrega.
+    fn load_reviewer(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let (tx, rx) = async_channel::unbounded();
+        let work = cx.background_spawn(async move {
+            let dir = models::ensure_reviewer(&models::default_dir()?, |p| {
+                let _ = tx.try_send(p);
+            })?;
+            engine.load_reviewer(&dir)
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok(progress) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.reviewer = Some(progress);
+                    cx.notify();
+                });
+            }
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.reviewer = None;
+                this.report(result.context("a revisão está desligada"), cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn live_text(&self) -> String {
+        let mut text = self.live_base.clone();
+        for (i, (block, pause)) in self.live_blocks.iter().enumerate() {
+            // Continuar um projeto sempre abre um parágrafo.
+            let pause = if i == 0 { f32::INFINITY } else { *pause };
+            append(&mut text, block, pause);
+        }
+        text
+    }
+
+    fn save_live(&mut self, project: &Project, text: &str, cx: &mut Context<Self>) {
+        if matches!(self.phase, Phase::Reprocessing(_)) {
+            return;
+        }
+        self.last_live_save = Instant::now();
+        let saved = project.write(Stage::Transcript, text);
+        self.report(saved, cx);
+    }
+
     fn is_live(&self) -> bool {
-        matches!(self.phase, Phase::Recording { .. } | Phase::Finishing)
+        matches!(
+            self.phase,
+            Phase::Recording { .. } | Phase::Finishing | Phase::Reprocessing(_)
+        )
     }
 
     // --- Salvamento -------------------------------------------------------------------------
@@ -278,6 +367,11 @@ impl Workspace {
                 self.report(started, cx);
             }
             Phase::Unavailable => self.load_engine(cx),
+            Phase::Reprocessing(mut redo) => {
+                redo.job.cancel();
+                redo.abandoned = true;
+                self.phase = Phase::Reprocessing(redo);
+            }
             other => self.phase = other,
         }
         cx.notify();
@@ -312,13 +406,26 @@ impl Workspace {
             self.projects.insert(0, project.clone());
         }
         self.show(Some(project), Stage::Transcript, window, cx);
-        self.live_text = text;
-        self.live_partial.clear();
-        self.live_scroll.scroll_to_bottom();
         self.phase = Phase::Recording {
             recording,
             started: Instant::now(),
         };
+        self.follow(rx, text, window, cx);
+        Ok(())
+    }
+
+    /// Mostra o texto chegando, a partir de `base`.
+    fn follow(
+        &mut self,
+        rx: async_channel::Receiver<Event>,
+        base: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.live_base = base;
+        self.live_blocks.clear();
+        self.live_partial.clear();
+        self.live_scroll.scroll_to_bottom();
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = rx.recv().await {
                 if this
@@ -330,7 +437,62 @@ impl Workspace {
             }
         })
         .detach();
-        Ok(())
+    }
+
+    /// Só com a revisão pronta: sem ela, o resultado poderia ser pior que o atual.
+    fn can_reprocess(&self) -> bool {
+        matches!(self.phase, Phase::Ready)
+            && self.polishing.is_none()
+            && self.engine.as_ref().is_some_and(|e| e.can_review())
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|p| !p.audios().is_empty())
+    }
+
+    /// Refaz a transcrição a partir do áudio original.
+    fn reprocess(&mut self, _: &Reprocess, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_reprocess() {
+            return;
+        }
+        let (Some(engine), Some(project)) = (self.engine.clone(), self.current.clone()) else {
+            return;
+        };
+        self.notice = None;
+        self.flush(cx);
+        let (tx, rx) = async_channel::unbounded();
+        let sink = Arc::new(move |event| drop(tx.try_send(event)));
+        let started = Reprocessing::start(project.audios(), engine, sink);
+        let Some(job) = self.report(started, cx) else {
+            return;
+        };
+        self.show(Some(project), Stage::Transcript, window, cx);
+        self.phase = Phase::Reprocessing(Redo {
+            job,
+            background: String::new(),
+            done: 0.0,
+            abandoned: false,
+        });
+        self.follow(rx, String::new(), window, cx);
+        cx.notify();
+    }
+
+    fn finish_reprocessing(&mut self, redo: Redo, project: &Project, cx: &mut Context<Self>) {
+        let text = self.live_text();
+        if redo.abandoned {
+            self.notice
+                .get_or_insert("Cancelado. A transcrição continua como estava.".into());
+        } else if text.is_empty() {
+            self.notice = Some("Não ouvi nenhuma fala. A transcrição continua como estava.".into());
+        } else {
+            let saved = project
+                .replace(Stage::Transcript, &text)
+                .and_then(|_| project.replace(Stage::Background, &redo.background));
+            if self.report(saved, cx).is_some() {
+                self.notice =
+                    Some("Transcrição refeita. A versão anterior está na pasta do projeto.".into());
+            }
+        }
     }
 
     fn on_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
@@ -345,29 +507,78 @@ impl Workspace {
             Event::Partial(text) => {
                 self.live_partial = text;
                 self.live_scroll.scroll_to_bottom();
+                // Um bloco pode durar bastante; não deixa muita fala só na memória.
+                if self.last_live_save.elapsed() > Duration::from_secs(5) {
+                    let mut text = self.live_text();
+                    append(&mut text, &self.live_partial, 0.0);
+                    self.save_live(&project, &text, cx);
+                }
             }
             Event::Final { text, pause } => {
                 self.live_partial.clear();
-                append(&mut self.live_text, &text, pause);
+                self.live_blocks.push((text, pause));
                 self.live_scroll.scroll_to_bottom();
-                // Salva a cada frase: se o app cair, só a frase atual se perde.
-                let saved = project.write(Stage::Transcript, &self.live_text);
-                self.report(saved, cx);
-                if !project.has_title() {
-                    let title = project::title_from(&self.live_text);
-                    self.update_project(project.dir(), cx, |p| p.set_title(&title));
+                let text = self.live_text();
+                self.save_live(&project, &text, cx);
+            }
+            Event::Reviewed { block, text } => {
+                if let Some(slot) = self.live_blocks.get_mut(block) {
+                    slot.0 = text;
                 }
+                let text = self.live_text();
+                self.save_live(&project, &text, cx);
+            }
+            Event::Background { text, at } => {
+                if let Phase::Reprocessing(redo) = &mut self.phase {
+                    append_background(&mut redo.background, &text, at);
+                } else {
+                    let saved = project.read(Stage::Background).and_then(|mut all| {
+                        append_background(&mut all, &text, at);
+                        project.write(Stage::Background, &all)
+                    });
+                    self.report(saved, cx);
+                }
+            }
+            Event::Processed(seconds) => {
+                if let Phase::Reprocessing(redo) = &mut self.phase {
+                    redo.done = (seconds / project.seconds().max(1.0)).min(1.0);
+                }
+            }
+            Event::Conversation(text) => {
+                self.live_blocks = vec![(text, f32::INFINITY)];
+                let text = self.live_text();
+                self.save_live(&project, &text, cx);
             }
             Event::Error(error) => {
                 self.notice = Some(error);
-                self.phase = Phase::Finishing; // descarta a captura
+                match &mut self.phase {
+                    Phase::Reprocessing(redo) => {
+                        redo.job.cancel();
+                        redo.abandoned = true;
+                    }
+                    phase => *phase = Phase::Finishing, // descarta a captura
+                }
             }
             Event::Done { seconds } => {
-                self.phase = Phase::Ready;
+                let phase = std::mem::replace(&mut self.phase, Phase::Ready);
                 self.live_partial.clear();
                 self.levels.iter_mut().for_each(|l| *l = 0.0);
+                if let Phase::Reprocessing(redo) = phase {
+                    self.finish_reprocessing(redo, &project, cx);
+                    self.show(Some(project), Stage::Transcript, window, cx);
+                    return;
+                }
                 self.update_project(project.dir(), cx, |p| p.add_seconds(seconds));
-                if self.live_text.is_empty() && self.notice.is_none() {
+                let text = self.live_text();
+                if !text.is_empty() {
+                    self.save_live(&project, &text, cx);
+                }
+                if !project.has_title() && !text.is_empty() {
+                    let title = project::title_from(&text);
+                    self.update_project(project.dir(), cx, |p| p.set_title(&title));
+                }
+                if self.live_blocks.iter().all(|(text, _)| text.is_empty()) && self.notice.is_none()
+                {
                     self.notice =
                         Some("Não ouvi nenhuma fala. O áudio foi salvo mesmo assim.".into());
                 }
@@ -421,9 +632,7 @@ impl Workspace {
                 if is_open {
                     this.flush(cx); // antes de escrever, para não sobrescrever o resultado
                 }
-                let saved = project
-                    .back_up(Stage::Polished)
-                    .and_then(|_| project.write(Stage::Polished, &polished.text));
+                let saved = project.replace(Stage::Polished, &polished.text);
                 if this.report(saved, cx).is_none() {
                     return;
                 }
@@ -534,6 +743,19 @@ impl Workspace {
                             }))
                     })),
             )
+            .children(self.reviewer.map(|progress| {
+                let label = match progress {
+                    Progress::Downloading(f) => {
+                        format!("Baixando o revisor de texto: {:.0}%", f * 100.)
+                    }
+                    Progress::Unpacking => "Instalando o revisor de texto…".into(),
+                };
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(label)
+            }))
     }
 
     /// Título, etapas e ações do projeto aberto.
@@ -572,6 +794,19 @@ impl Workspace {
                             }),
                     )
                     .child(div().flex_1())
+                    .when(!project.audios().is_empty(), |d| {
+                        d.child(
+                            Button::new("reprocess")
+                                .ghost()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .tooltip("Transcrever de novo a partir do áudio (Ctrl+Shift+R)")
+                                .disabled(!self.can_reprocess())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reprocess(&Reprocess, window, cx)
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("copy")
                             .ghost()
@@ -632,7 +867,8 @@ impl Workspace {
         };
 
         let body = if self.is_live() {
-            let mut paragraphs: Vec<&str> = self.live_text.split("\n\n").collect();
+            let live_text = self.live_text();
+            let mut paragraphs: Vec<&str> = live_text.split("\n\n").collect();
             let last = paragraphs.pop().unwrap_or_default();
             let partial = if last.is_empty() || self.live_partial.is_empty() {
                 self.live_partial.clone()
@@ -660,7 +896,10 @@ impl Workspace {
                 .child(if empty {
                     div()
                         .text_color(theme.muted_foreground)
-                        .child("Ouvindo…")
+                        .child(match self.phase {
+                            Phase::Reprocessing(_) => "Ouvindo a gravação de novo…",
+                            _ => "Ouvindo…",
+                        })
                         .into_any_element()
                 } else {
                     div()
@@ -737,7 +976,12 @@ impl Workspace {
             ),
             Phase::Ready => (IconName::Mic, "Gravar (Ctrl+R)", true),
             Phase::Recording { .. } => (IconName::Square, "Parar (Ctrl+R)", true),
-            Phase::Finishing => (IconName::Mic, "Terminando a transcrição", false),
+            Phase::Finishing => (IconName::Mic, "Revisando a transcrição", false),
+            Phase::Reprocessing(ref redo) => (
+                IconName::Square,
+                "Cancelar e manter o texto atual (Ctrl+R)",
+                !redo.abandoned,
+            ),
         };
         let recording = matches!(self.phase, Phase::Recording { .. });
         let status = match &self.phase {
@@ -751,7 +995,9 @@ impl Workspace {
                 let s = started.elapsed().as_secs();
                 format!("{:02}:{:02}", s / 60, s % 60)
             }
-            Phase::Finishing => "Terminando…".into(),
+            Phase::Finishing => "Revisando…".into(),
+            Phase::Reprocessing(redo) if redo.abandoned => "Cancelando…".into(),
+            Phase::Reprocessing(redo) => format!("Refazendo {:.0}%", redo.done * 100.),
         };
         let button_color = if recording {
             theme::recording()
@@ -877,6 +1123,7 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::toggle_recording))
             .on_action(cx.listener(Self::polish))
+            .on_action(cx.listener(Self::reprocess))
             .on_action(cx.listener(Self::new_project))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.sidebar_open = !this.sidebar_open;

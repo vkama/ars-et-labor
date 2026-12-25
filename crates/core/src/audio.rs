@@ -1,25 +1,29 @@
-//! Microfone → AAC em disco → transcrição, cada etapa na sua thread.
+//! Microfone → AAC em disco → transcrição, cada etapa na sua thread. Ou só AAC → transcrição,
+//! para refazer gravações antigas.
 //!
 //! O arquivo de áudio nunca espera pela transcrição: se o reconhecimento atrasar, só a
 //! fila dele cresce.
 
 use crate::{
     Event, Sink,
-    speech::{Engine, Live, RATE},
+    conversation::{self, Spoken},
+    speech::{Block, Engine, Live, RATE, Review},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use cpal::{
     ErrorKind, FromSample, Sample, SampleFormat, SizedSample,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+use fdk_aac::dec::{Decoder, DecoderError, Transport as Input};
 use fdk_aac::enc::{AudioObjectType, BitRate, ChannelMode, Encoder, EncoderParams, Transport};
 use sherpa_onnx::LinearResampler;
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     thread,
@@ -54,11 +58,105 @@ impl Recording {
             }
         });
         let rate = ready.recv().context("a captura de áudio não iniciou")??;
-        spawn_pipeline(&path, rate, audio, engine, sink)?;
+        spawn_pipeline(Some(&path), rate, audio, engine, sink, Arc::default())?;
         Ok(Self { _stop: stop })
     }
 
     pub fn stop(self) {}
+}
+
+/// Transcrição refeita a partir de gravações salvas. Usa os mesmos eventos de uma gravação.
+pub struct Reprocessing {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Reprocessing {
+    /// Trata os arquivos como uma gravação só, para cada pessoa ter um único número.
+    pub fn start(paths: Vec<PathBuf>, engine: Arc<Engine>, sink: Sink) -> Result<Self> {
+        let cancelled = Arc::<AtomicBool>::default();
+        let (audio_tx, audio) = channel();
+        let rate = RATE as u32;
+        spawn_pipeline(None, rate, audio, engine, sink.clone(), cancelled.clone())?;
+        let stop = cancelled.clone();
+        thread::spawn(move || {
+            for path in paths {
+                let read = read_aac(&path, |samples| {
+                    audio_tx.send(samples).is_ok() && !stop.load(Ordering::Relaxed)
+                });
+                if let Err(error) = read {
+                    sink(Event::Error(format!("{error:#}")));
+                    return;
+                }
+                // Separa as gravações em parágrafos diferentes.
+                let _ = audio_tx.send(vec![0.0; 3 * RATE as usize]);
+            }
+        });
+        Ok(Self { cancelled })
+    }
+
+    /// Para assim que possível. [`Event::Done`] ainda chega.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Entrega o arquivo em trechos mono a 16 kHz, até o fim ou até `each` devolver `false`.
+fn read_aac(path: &Path, mut each: impl FnMut(Vec<f32>) -> bool) -> Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let bytes = fs::read(path).with_context(|| format!("não foi possível abrir {name}"))?;
+    let mut decoder = Decoder::new(Input::Adts);
+    let mut pcm = vec![0i16; 2048 * 8];
+    let mut resampler: Option<(i32, LinearResampler)> = None;
+    let mut rest = &bytes[..];
+    loop {
+        let used = decoder
+            .fill(rest)
+            .map_err(|e| anyhow!("não foi possível ler {name}: {e}"))?;
+        rest = &rest[used..];
+        let mut decoded = false;
+        let mut damaged = 0;
+        loop {
+            match decoder.decode_frame(&mut pcm) {
+                Ok(()) => {}
+                Err(DecoderError::NOT_ENOUGH_BITS | DecoderError::TRANSPORT_SYNC_ERROR) => break,
+                // Um quadro danificado não invalida o resto do arquivo.
+                Err(_) if damaged < 100 => {
+                    damaged += 1;
+                    continue;
+                }
+                Err(_) => break,
+            }
+            damaged = 0;
+            decoded = true;
+            let info = decoder.stream_info();
+            let (rate, channels) = (info.sampleRate, info.numChannels.max(1) as usize);
+            let mono: Vec<f32> = pcm[..decoder.decoded_frame_size()]
+                .chunks_exact(channels)
+                .map(|f| f.iter().map(|&s| f32::from_sample(s)).sum::<f32>() / channels as f32)
+                .collect();
+            if resampler.as_ref().is_none_or(|(from, _)| *from != rate) {
+                resampler = Some((
+                    rate,
+                    LinearResampler::create(rate, RATE).context("resampler")?,
+                ));
+            }
+            if let Some((_, resampler)) = &resampler
+                && !each(resampler.resample(&mono, false))
+            {
+                return Ok(());
+            }
+        }
+        if rest.is_empty() || (used == 0 && !decoded) {
+            break;
+        }
+    }
+    match resampler {
+        Some((_, resampler)) => {
+            each(resampler.resample(&[], true));
+            Ok(())
+        }
+        None => bail!("{name} não tem áudio legível"),
+    }
 }
 
 fn open_microphone(audio: Sender<Vec<f32>>, errors: Sink) -> Result<(cpal::Stream, u32)> {
@@ -108,55 +206,130 @@ where
     )?)
 }
 
-/// Grava e transcreve blocos mono até `audio` fechar. Também serve para testes sem microfone.
+/// Transcreve blocos mono até `audio` fechar e, se houver `path`, grava ao mesmo tempo.
 pub fn spawn_pipeline(
-    path: &Path,
+    path: Option<&Path>,
     rate: u32,
     audio: Receiver<Vec<f32>>,
     engine: Arc<Engine>,
     sink: Sink,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<()> {
-    let mut writer = AacWriter::create(path, rate)?;
-    let to_speech = LinearResampler::create(rate as i32, RATE).context("resampler")?;
+    let mut writer = path.map(|p| AacWriter::create(p, rate)).transpose()?;
+    let to_speech = (rate != RATE as u32)
+        .then(|| LinearResampler::create(rate as i32, RATE).context("resampler"))
+        .transpose()?;
     let (speech_tx, speech) = channel::<Vec<f32>>();
 
     let events = sink.clone();
     let writing = thread::spawn(move || {
         let mut samples = 0usize;
-        let mut failed = false;
-        for block in audio {
-            samples += block.len();
-            events(Event::Level(level(&block)));
-            if !failed && let Err(error) = writer.write(&block) {
-                failed = true;
-                events(Event::Error(format!(
-                    "não foi possível salvar o áudio: {error}"
-                )));
-            }
-            let _ = speech_tx.send(to_speech.resample(&block, false));
-        }
-        let _ = speech_tx.send(to_speech.resample(&[], true));
-        if !failed && let Err(error) = writer.finish() {
+        let failed = |error| {
             events(Event::Error(format!(
                 "não foi possível salvar o áudio: {error}"
-            )));
+            )))
+        };
+        for block in audio {
+            samples += block.len();
+            if let Some(open) = &mut writer {
+                events(Event::Level(level(&block)));
+                if let Err(error) = open.write(&block) {
+                    writer = None;
+                    failed(error);
+                }
+            }
+            let _ = speech_tx.send(match &to_speech {
+                Some(resampler) => resampler.resample(&block, false),
+                None => block,
+            });
+        }
+        if let Some(resampler) = &to_speech {
+            let _ = speech_tx.send(resampler.resample(&[], true));
+        }
+        if let Some(Err(error)) = writer.map(AacWriter::finish) {
+            failed(error);
         }
         samples as f32 / rate as f32
     });
 
+    let (review_tx, to_review) = channel::<Block>();
+    let reviewing = thread::spawn({
+        let (engine, sink, cancelled) = (engine.clone(), sink.clone(), cancelled.clone());
+        move || {
+            let mut spoken = Vec::new();
+            for block in to_review {
+                if cancelled.load(Ordering::Relaxed) {
+                    continue;
+                }
+                sink(Event::Processed(block.at));
+                let mut keep = |text: &str| {
+                    spoken.push(Spoken {
+                        text: text.to_owned(),
+                        heard: block.heard.clone(),
+                        pause: block.pause,
+                    })
+                };
+                let text = match engine.review(&block) {
+                    Review::Keep => {
+                        keep(&block.text);
+                        continue;
+                    }
+                    Review::Replace(text) => text,
+                    Review::Doubt => {
+                        sink(Event::Background {
+                            text: block.text,
+                            at: block.at,
+                        });
+                        String::new()
+                    }
+                };
+                keep(&text);
+                sink(Event::Reviewed {
+                    block: block.index,
+                    text,
+                });
+            }
+            spoken
+        }
+    });
+
     thread::spawn(move || {
+        let review = |blocks: Vec<Block>| {
+            for block in blocks {
+                let _ = review_tx.send(block);
+            }
+        };
+        // A separação por pessoa precisa da gravação inteira.
+        let mut whole = Vec::new();
         match Live::new(&engine, sink.clone()) {
             Ok(mut live) => {
-                while let Ok(block) = speech.recv() {
-                    live.push(&block);
-                    while let Ok(block) = speech.try_recv() {
-                        live.push(&block);
+                while let Ok(samples) = speech.recv() {
+                    if cancelled.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    whole.extend_from_slice(&samples);
+                    review(live.push(&samples));
+                    while !cancelled.load(Ordering::Relaxed)
+                        && let Ok(samples) = speech.try_recv()
+                    {
+                        whole.extend_from_slice(&samples);
+                        review(live.push(&samples));
                     }
                     live.refresh_partial();
                 }
-                live.finish();
+                if !cancelled.load(Ordering::Relaxed) {
+                    review(live.finish());
+                }
             }
             Err(error) => sink(Event::Error(error.to_string())),
+        }
+        drop(review_tx);
+        let spoken = reviewing.join().unwrap_or_default();
+        if !spoken.is_empty()
+            && !cancelled.load(Ordering::Relaxed)
+            && let Some(text) = conversation::write(&spoken, &engine.turns(&whole))
+        {
+            sink(Event::Conversation(text));
         }
         let seconds = writing.join().unwrap_or_default();
         sink(Event::Done { seconds });
@@ -251,6 +424,43 @@ mod tests {
             assert_eq!((bytes[0], bytes[1] & 0xF0), (0xFF, 0xF0));
             assert!((8_000..20_000).contains(&bytes.len()), "{}", bytes.len());
         }
+    }
+
+    #[test]
+    fn reads_back_what_it_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audio.aac");
+        let mut writer = AacWriter::create(&path, 48_000).unwrap();
+        let tone: Vec<f32> = (0..96_000)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.3)
+            .collect();
+        writer.write(&tone).unwrap();
+        writer.finish().unwrap();
+        let read = |path: &Path| {
+            let mut all = Vec::new();
+            read_aac(path, |s| {
+                all.extend(s);
+                true
+            })
+            .map(|_| all)
+        };
+        let all = read(&path).unwrap();
+        assert!((32_000..34_500).contains(&all.len()), "{}", all.len());
+        let middle = &all[8_000..24_000];
+        let power = middle.iter().map(|s| s * s).sum::<f32>() / middle.len() as f32;
+        assert!((power - 0.045).abs() < 0.005, "{power}");
+
+        // Danificado no meio e cortado no fim: o que sobrou ainda serve.
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.truncate(bytes.len() * 3 / 4);
+        let half = bytes.len() / 2;
+        bytes[half..half + 300].fill(0x55);
+        fs::write(&path, &bytes).unwrap();
+        assert!(read(&path).unwrap().len() > 12_000);
+
+        fs::write(&path, b"isto nao e audio").unwrap();
+        assert!(read(&path).is_err());
+        assert!(read(&dir.path().join("nada.aac")).is_err());
     }
 
     #[test]

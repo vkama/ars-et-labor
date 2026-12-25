@@ -1,22 +1,72 @@
-//! Transcrição local: o VAD separa as frases e o Parakeet transcreve cada uma.
+//! Transcrição local em dois passos.
 //!
-//! O modelo não é de streaming. O efeito "ao vivo" vem de transcrever de novo, várias
-//! vezes por segundo, a frase que ainda está sendo falada.
+//! 1. **Ao vivo:** o Parakeet, rápido, transcreve de novo o bloco em andamento várias vezes por
+//!    segundo. Usar o bloco inteiro, e não só a última frase, dá contexto e reduz erros.
+//! 2. **Revisão:** o Cohere Transcribe, mais preciso e mais lento, refaz cada bloco fechado em
+//!    segundo plano.
 
-use crate::{Event, Sink, models::ModelPaths};
+use crate::{
+    Event, PARAGRAPH_PAUSE, Sink,
+    conversation::{Turn, Word, normalized},
+    models::ModelPaths,
+    speakers::{self, Operators},
+};
 use anyhow::{Context, Result};
 use sherpa_onnx::*;
+use std::{path::Path, sync::OnceLock};
 
 pub const RATE: i32 = 16_000;
+const SECOND: usize = RATE as usize;
 const WINDOW: usize = 512;
-/// Áudio novo necessário para refazer a hipótese parcial.
-const PARTIAL_EVERY: usize = RATE as usize / 2;
-/// Quanto guardar antes do início da fala, para não cortar a primeira sílaba.
-const PRE_ROLL: usize = RATE as usize * 2 / 5;
+/// Áudio novo necessário para refazer a hipótese ao vivo.
+const PARTIAL_EVERY: usize = SECOND / 2;
+/// Áudio mantido em volta da fala, para não cortar sílabas.
+const PADDING: usize = SECOND * 3 / 10;
+/// A partir daqui, o bloco fecha na próxima pausa.
+const BLOCK_TARGET: usize = SECOND * 20;
+/// O Cohere precisa saber o idioma de antemão.
+const LANGUAGE: &str = "pt";
 
 pub struct Engine {
-    recognizer: OfflineRecognizer,
+    live: OfflineRecognizer,
+    reviewer: OnceLock<OfflineRecognizer>,
     vad_model: String,
+    voices: SpeakerEmbeddingExtractor,
+    diarizer: OfflineSpeakerDiarization,
+}
+
+fn threads(max: usize) -> i32 {
+    std::thread::available_parallelism().map_or(4, |n| (n.get() / 3).clamp(1, max)) as i32
+}
+
+fn transcribe(recognizer: &OfflineRecognizer, samples: &[f32]) -> String {
+    decode(recognizer, samples)
+        .map(|r| r.text.trim().to_owned())
+        .unwrap_or_default()
+}
+
+fn decode(recognizer: &OfflineRecognizer, samples: &[f32]) -> Option<OfflineRecognizerResult> {
+    let stream = recognizer.create_stream();
+    stream.accept_waveform(RATE, samples);
+    recognizer.decode(&stream);
+    stream.get_result()
+}
+
+/// Junta os pedaços de palavra do modelo ao vivo, com o horário contado a partir de `start`.
+fn timed_words(result: &OfflineRecognizerResult, start: f32) -> Vec<Word> {
+    let times = result.timestamps.as_deref().unwrap_or_default();
+    let mut words: Vec<Word> = Vec::new();
+    for (token, at) in result.tokens.iter().zip(times) {
+        let piece = token.trim_start_matches([' ', '▁']);
+        match words.last_mut() {
+            Some(word) if piece.len() == token.len() => word.text.push_str(piece),
+            _ => words.push(Word {
+                text: piece.to_owned(),
+                at: start + at,
+            }),
+        }
+    }
+    words
 }
 
 impl Engine {
@@ -30,37 +80,174 @@ impl Engine {
         };
         config.model_config.tokens = file("tokens.txt");
         config.model_config.model_type = Some("nemo_transducer".into());
-        config.model_config.num_threads =
-            std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(1, 8)) as i32;
+        config.model_config.num_threads = threads(6);
         Ok(Self {
-            recognizer: OfflineRecognizer::create(&config)
+            live: OfflineRecognizer::create(&config)
                 .context("não foi possível carregar o modelo de fala")?,
+            reviewer: OnceLock::new(),
             vad_model: paths.vad.to_string_lossy().into_owned(),
+            voices: speakers::load_extractor(&paths.speaker)?,
+            diarizer: speakers::load_diarizer(&paths.turns, &paths.speaker, threads(6))?,
         })
     }
 
-    pub fn transcribe(&self, samples: &[f32]) -> String {
-        let stream = self.recognizer.create_stream();
-        stream.accept_waveform(RATE, samples);
-        self.recognizer.decode(&stream);
-        stream
-            .get_result()
-            .map(|r| r.text.trim().to_owned())
-            .unwrap_or_default()
+    /// Liga a revisão. Pode ser chamado a qualquer momento, até durante uma gravação.
+    pub fn load_reviewer(&self, dir: &Path) -> Result<()> {
+        let file = |name: &str| Some(dir.join(name).to_string_lossy().into_owned());
+        let mut config = OfflineRecognizerConfig::default();
+        config.model_config.cohere_transcribe = OfflineCohereTranscribeModelConfig {
+            encoder: file("encoder.int8.onnx"),
+            decoder: file("decoder.int8.onnx"),
+            language: Some(LANGUAGE.into()),
+            use_punct: true,
+            use_itn: true,
+        };
+        config.model_config.tokens = file("tokens.txt");
+        config.model_config.num_threads = threads(10);
+        let reviewer = OfflineRecognizer::create(&config)
+            .context("não foi possível carregar o modelo de revisão")?;
+        let _ = self.reviewer.set(reviewer);
+        Ok(())
+    }
+
+    pub fn can_review(&self) -> bool {
+        self.reviewer.get().is_some()
+    }
+
+    /// Compara o bloco com uma segunda transcrição, mais precisa.
+    pub fn review(&self, block: &Block) -> Review {
+        let Some(reviewer) = self.reviewer.get() else {
+            return Review::Keep;
+        };
+        let reviewed = transcribe(reviewer, &block.samples);
+        if !is_stuck(&reviewed) {
+            return judge(reviewed, &block.text);
+        }
+        // Preso numa repetição, ele engole o que vem depois. Trechos menores costumam destravar.
+        let Some(middle) = widest_gap(&block.heard) else {
+            return Review::Keep;
+        };
+        let cut =
+            ((block.heard[middle].at - block.from) * RATE as f32 - 0.1 * RATE as f32) as usize;
+        let (before, after) = block.samples.split_at(cut.min(block.samples.len()));
+        let (first, second) = block.heard.split_at(middle);
+        let mut text = String::new();
+        for (samples, heard) in [(before, first), (after, second)] {
+            let live = heard.iter().map(|w| &*w.text).collect::<Vec<_>>().join(" ");
+            let reviewed = transcribe(reviewer, samples);
+            let part = match judge(reviewed, &live) {
+                Review::Replace(part) if !is_stuck(&part) => part,
+                _ => live,
+            };
+            crate::append(&mut text, &part, 0.0);
+        }
+        Review::Replace(text)
+    }
+
+    /// Separa a gravação inteira em turnos de fala, um por voz.
+    pub fn turns(&self, samples: &[f32]) -> Vec<Turn> {
+        let Some(result) = self.diarizer.process(samples) else {
+            return Vec::new();
+        };
+        let turn = |s: OfflineSpeakerDiarizationSegment| Turn {
+            start: s.start,
+            end: s.end,
+            speaker: s.speaker,
+        };
+        result.sort_by_start_time().into_iter().map(turn).collect()
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Review {
+    /// Fica o texto ao vivo.
+    Keep,
+    Replace(String),
+    /// Trecho mínimo em que os modelos ouviram coisas diferentes: provavelmente ruído.
+    Doubt,
+}
+
+/// Verdadeiro se um trecho de até quatro palavras se repete muitas vezes seguidas.
+fn is_stuck(text: &str) -> bool {
+    const REPEATS: usize = 8;
+    let words: Vec<String> = text.split_whitespace().map(normalized).collect();
+    (1..=4).any(|period| {
+        let mut run = 0;
+        words.iter().zip(words.iter().skip(period)).any(|(a, b)| {
+            run = if a == b { run + 1 } else { 0 };
+            run >= period * (REPEATS - 1)
+        })
+    })
+}
+
+/// Palavra que vem depois da maior pausa na metade central do trecho.
+fn widest_gap(heard: &[Word]) -> Option<usize> {
+    let quarter = heard.len() / 4;
+    (quarter.max(1)..heard.len() - quarter).max_by(|&a, &b| {
+        let gap = |i: usize| heard[i].at - heard[i - 1].at;
+        gap(a).total_cmp(&gap(b))
+    })
+}
+
+/// O revisor é mais preciso, mas pode inventar frases a partir de ruído. Dois modelos
+/// diferentes raramente inventam a mesma coisa, então ele só vale quando os dois concordam.
+fn judge(reviewed: String, live: &str) -> Review {
+    let words = |text: &str| -> Vec<String> {
+        text.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let (new, old) = (words(&reviewed), words(live));
+    let mut unmatched = old.clone();
+    let shared = new
+        .iter()
+        .filter(|word| {
+            let found = unmatched.iter().position(|w| w == *word);
+            found.map(|i| unmatched.swap_remove(i)).is_some()
+        })
+        .count();
+    let agreement = shared as f32 / new.len().max(old.len()).max(1) as f32;
+    if agreement >= 0.4 {
+        Review::Replace(reviewed)
+    } else if old.len() <= 2 {
+        Review::Doubt
+    } else {
+        Review::Keep
+    }
+}
+
+/// Bloco fechado, pronto para revisão.
+pub struct Block {
+    pub index: usize,
+    pub samples: Vec<f32>,
+    pub text: String,
+    /// Palavras de `text`, com horário.
+    pub heard: Vec<Word>,
+    pub pause: f32,
+    /// Início da fala, em segundos.
+    pub at: f32,
+    /// Início de `samples`, em segundos; um pouco antes da fala.
+    pub from: f32,
+}
+
+/// Posições são contadas em amostras desde o início da gravação.
 pub struct Live<'a> {
     engine: &'a Engine,
     vad: VoiceActivityDetector,
     sink: Sink,
     /// Amostras ainda não entregues ao VAD (menos que uma janela).
     carry: Vec<f32>,
-    /// Áudio desde o fim da última frase; `pending[0]` é a amostra `pending_start`.
-    pending: Vec<f32>,
-    pending_start: usize,
-    last_partial_len: usize,
+    /// Áudio do bloco aberto, ou só a margem recente quando não há fala.
+    audio: Vec<f32>,
+    audio_start: usize,
+    /// Início e fim da fala já confirmada no bloco aberto.
+    open: Option<(usize, usize)>,
     last_end: usize,
+    last_partial: usize,
+    blocks: usize,
+    operators: Operators,
 }
 
 impl<'a> Live<'a> {
@@ -84,71 +271,204 @@ impl<'a> Live<'a> {
                 .context("não foi possível carregar o detector de voz")?,
             sink,
             carry: Vec::new(),
-            pending: Vec::new(),
-            pending_start: 0,
-            last_partial_len: 0,
+            audio: Vec::new(),
+            audio_start: 0,
+            open: None,
             last_end: 0,
+            last_partial: 0,
+            blocks: 0,
+            operators: Operators::default(),
         })
     }
 
-    /// Recebe áudio mono a 16 kHz.
-    pub fn push(&mut self, samples: &[f32]) {
+    fn now(&self) -> usize {
+        self.audio_start + self.audio.len()
+    }
+
+    /// Recebe áudio mono a 16 kHz e devolve os blocos que fecharam.
+    pub fn push(&mut self, samples: &[f32]) -> Vec<Block> {
+        let mut closed = Vec::new();
         self.carry.extend_from_slice(samples);
-        let ready = self.carry.len() / WINDOW * WINDOW;
-        for window in self.carry[..ready].as_chunks::<WINDOW>().0 {
-            self.vad.accept_waveform(window);
+        while self.carry.len() >= WINDOW {
+            let window: Vec<f32> = self.carry.drain(..WINDOW).collect();
+            self.vad.accept_waveform(&window);
+            self.audio.extend(window);
+            closed.extend(self.advance());
         }
-        self.pending.extend(self.carry.drain(..ready));
-        self.take_segments();
+        closed
+    }
+
+    fn advance(&mut self) -> Vec<Block> {
+        let mut closed = self.take_segments();
         if !self.vad.detected() {
-            let excess = self.pending.len().saturating_sub(PRE_ROLL);
-            self.discard(excess);
+            closed.extend(self.close_if_paused());
+        }
+        closed
+    }
+
+    fn close_if_paused(&mut self) -> Option<Block> {
+        match self.open {
+            Some((start, end)) => {
+                let long = end - start >= BLOCK_TARGET;
+                let paused = self.now() - end >= (PARAGRAPH_PAUSE * RATE as f32) as usize;
+                if long || paused {
+                    self.close(self.now())
+                } else {
+                    None
+                }
+            }
+            None => {
+                // Folga maior que a margem: o VAD só avisa um pouco depois de a fala começar.
+                let keep = SECOND;
+                self.discard_until(self.now().saturating_sub(keep));
+                None
+            }
         }
     }
 
-    /// Atualiza a hipótese parcial. Chame só quando não houver áudio na fila.
+    fn take_segments(&mut self) -> Vec<Block> {
+        let mut closed = Vec::new();
+        while let Some(segment) = self.vad.front() {
+            self.vad.pop();
+            let start = segment.start().max(0) as usize;
+            let end = start + segment.n() as usize;
+            let voice = speakers::listen(&self.engine.voices, RATE, segment.samples());
+            // Curto demais para reconhecer a voz: fica com o operador.
+            if voice.is_none_or(|voice| self.operators.accept(voice)) {
+                self.open = Some((self.open.map_or(start, |(first, _)| first), end));
+                continue;
+            }
+            // Fecha antes, para a fala de fundo não entrar no áudio do bloco.
+            closed.extend(self.close(start));
+            let text = transcribe(&self.engine.live, segment.samples());
+            if !text.is_empty() {
+                (self.sink)(Event::Background {
+                    text,
+                    at: start as f32 / RATE as f32,
+                });
+            }
+            (self.sink)(Event::Partial(String::new()));
+            self.discard_until(end);
+        }
+        closed
+    }
+
+    /// Atualiza a hipótese ao vivo. Chame só quando não houver áudio na fila.
     pub fn refresh_partial(&mut self) {
-        if self.vad.detected() && self.pending.len() >= self.last_partial_len + PARTIAL_EVERY {
-            self.last_partial_len = self.pending.len();
-            let text = self.engine.transcribe(&self.pending);
+        let speaking = self.vad.detected();
+        if (speaking || self.open.is_some()) && self.now() >= self.last_partial + PARTIAL_EVERY {
+            // Em silêncio, uma última passada basta para fechar a frase.
+            if !speaking
+                && self
+                    .open
+                    .is_some_and(|(_, end)| self.last_partial > end + PADDING)
+            {
+                return;
+            }
+            self.last_partial = self.now();
+            let text = transcribe(&self.engine.live, &self.audio);
             (self.sink)(Event::Partial(text));
         }
     }
 
-    pub fn finish(mut self) {
-        let rest = std::mem::take(&mut self.carry);
-        if !rest.is_empty() {
-            let mut window = rest;
-            window.resize(WINDOW, 0.0);
-            self.vad.accept_waveform(&window);
+    pub fn finish(mut self) -> Vec<Block> {
+        if !self.carry.is_empty() {
+            self.carry.resize(WINDOW, 0.0);
+            self.vad.accept_waveform(&self.carry);
+            self.audio.append(&mut self.carry);
         }
         self.vad.flush();
-        self.take_segments();
+        let mut closed = self.take_segments();
+        closed.extend(self.close(self.now()));
+        closed
     }
 
-    fn take_segments(&mut self) {
-        while let Some(segment) = self.vad.front() {
-            let start = segment.start().max(0) as usize;
-            let end = start + segment.n() as usize;
-            let text = self.engine.transcribe(segment.samples());
-            if text.is_empty() {
-                (self.sink)(Event::Partial(String::new()));
-            } else {
-                let pause = start.saturating_sub(self.last_end) as f32 / RATE as f32;
-                self.last_end = end;
-                (self.sink)(Event::Final { text, pause });
-            }
-            self.vad.pop();
-            self.discard(end.saturating_sub(self.pending_start));
+    /// Fecha o bloco aberto sem usar áudio a partir de `limit`.
+    fn close(&mut self, limit: usize) -> Option<Block> {
+        let (start, end) = self.open.take()?;
+        let from = start.saturating_sub(PADDING).max(self.audio_start);
+        let to = (end + PADDING).min(limit).min(self.now()).max(from);
+        let samples = self.audio[from - self.audio_start..to - self.audio_start].to_vec();
+        self.discard_until(end);
+        let seconds = |position: usize| position as f32 / RATE as f32;
+        let (text, heard) = decode(&self.engine.live, &samples)
+            .map(|r| (r.text.trim().to_owned(), timed_words(&r, seconds(from))))
+            .unwrap_or_default();
+        if text.is_empty() {
+            (self.sink)(Event::Partial(String::new()));
+            return None;
         }
+        let pause = seconds(start.saturating_sub(self.last_end));
+        self.last_end = end;
+        let index = self.blocks;
+        self.blocks += 1;
+        (self.sink)(Event::Final {
+            text: text.clone(),
+            pause,
+        });
+        Some(Block {
+            index,
+            samples,
+            text,
+            heard,
+            pause,
+            at: seconds(start),
+            from: seconds(from),
+        })
     }
 
-    fn discard(&mut self, count: usize) {
-        let count = count.min(self.pending.len());
-        if count > 0 {
-            self.pending.drain(..count);
-            self.pending_start += count;
-            self.last_partial_len = 0;
-        }
+    fn discard_until(&mut self, position: usize) {
+        let count = position
+            .saturating_sub(self.audio_start)
+            .min(self.audio.len());
+        self.audio.drain(..count);
+        self.audio_start += count;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Review, Word, is_stuck, judge, widest_gap};
+
+    #[test]
+    fn detects_a_stuck_reviewer() {
+        assert!(is_stuck(&format!(
+            "Já tomou anestesia? {}",
+            "não, ".repeat(40)
+        )));
+        assert!(is_stuck(&"entra aí, ".repeat(9)));
+        assert!(!is_stuck(
+            "Ela fala: entra, entra, entra. Não, não, não, não!"
+        ));
+        assert!(!is_stuck(""));
+    }
+
+    #[test]
+    fn splits_at_the_longest_central_pause() {
+        let words = |times: &[f32]| -> Vec<Word> {
+            let word = |&at| Word {
+                text: "a".into(),
+                at,
+            };
+            times.iter().map(word).collect()
+        };
+        let long_edges = words(&[0.0, 5.0, 5.5, 6.0, 8.0, 8.5, 9.0, 15.0]);
+        assert_eq!(widest_gap(&long_edges), Some(4));
+        assert_eq!(widest_gap(&words(&[0.0])), None);
+        assert_eq!(widest_gap(&[]), None);
+    }
+
+    #[test]
+    fn reviewer_needs_agreement() {
+        let judge = |new: &str, live: &str| judge(new.to_owned(), live);
+        let live = "Um dias em Salvador. E depois a gente vai para o Recife. Tá bom.";
+        let better = "Beleza. Três dias em Salvador. E depois a gente vai pra Recife. Tá bom.";
+        assert_eq!(judge(better, live), Review::Replace(better.into()));
+        assert_eq!(judge("", live), Review::Keep);
+        assert_eq!(judge("Um dias", live), Review::Keep);
+        assert_eq!(judge(&"vai ".repeat(60), live), Review::Keep);
+        assert_eq!(judge("Sim.", "sim"), Review::Replace("Sim.".into()));
+        assert_eq!(judge("Oi, tudo bom?", "Oh"), Review::Doubt);
+        assert_eq!(judge("", "Oh"), Review::Doubt);
     }
 }

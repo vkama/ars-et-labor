@@ -6,6 +6,8 @@
 //!   audio.aac         gravação original (audio-2.aac, ... se continuar depois)
 //!   transcricao.md    o que foi dito
 //!   lapidado.md       versão corrigida pela LLM
+//!   *.anterior.md     versões guardadas antes de refazer uma etapa
+//!   ao-fundo.md       conversas próximas, separadas da transcrição
 //! ```
 
 use anyhow::{Context, Result};
@@ -20,15 +22,18 @@ use std::{
 pub enum Stage {
     Transcript,
     Polished,
+    /// Fala de quem não estava falando com o app.
+    Background,
 }
 
 impl Stage {
-    pub const ALL: [Stage; 2] = [Stage::Transcript, Stage::Polished];
+    pub const ALL: [Stage; 3] = [Stage::Transcript, Stage::Polished, Stage::Background];
 
     pub fn label(self) -> &'static str {
         match self {
             Stage::Transcript => "Transcrição",
             Stage::Polished => "Lapidado",
+            Stage::Background => "Ao fundo",
         }
     }
 
@@ -36,6 +41,7 @@ impl Stage {
         match self {
             Stage::Transcript => "transcricao.md",
             Stage::Polished => "lapidado.md",
+            Stage::Background => "ao-fundo.md",
         }
     }
 }
@@ -145,13 +151,21 @@ impl Project {
 
     /// Caminho livre para a próxima gravação.
     pub fn next_audio(&self) -> PathBuf {
-        let mut path = self.dir.join("audio.aac");
-        let mut n = 2;
-        while path.exists() {
-            path = self.dir.join(format!("audio-{n}.aac"));
-            n += 1;
-        }
-        path
+        numbered(&self.dir, "audio", "aac")
+            .find(|path| !path.exists())
+            .expect("a sequência não termina")
+    }
+
+    /// Gravações do projeto, em ordem.
+    pub fn audios(&self) -> Vec<PathBuf> {
+        numbered(&self.dir, "audio", "aac")
+            .take_while(|path| path.exists())
+            .collect()
+    }
+
+    /// Duração somada das gravações.
+    pub fn seconds(&self) -> f32 {
+        self.meta.seconds
     }
 
     pub fn has(&self, stage: Stage) -> bool {
@@ -170,14 +184,25 @@ impl Project {
         write_atomic(&self.dir.join(stage.file()), text.as_bytes())
     }
 
-    /// Guarda a versão atual da etapa em `<nome>.anterior.md` antes de ela ser refeita.
-    pub fn back_up(&self, stage: Stage) -> Result<()> {
-        let path = self.dir.join(stage.file());
-        if path.exists() {
-            fs::copy(&path, path.with_extension("anterior.md"))
-                .context("não foi possível guardar a versão anterior")?;
+    /// Troca o texto de uma etapa refeita. A versão atual fica guardada em
+    /// `<nome>.anterior.md`, `<nome>.anterior-2.md`..., sem nunca substituir uma mais antiga.
+    pub fn replace(&self, stage: Stage, text: &str) -> Result<()> {
+        let old = self.read(stage)?;
+        if old == text {
+            return Ok(());
         }
-        Ok(())
+        let path = self.dir.join(stage.file());
+        if !old.trim().is_empty() {
+            let name = format!("{}.anterior", stage.file().trim_end_matches(".md"));
+            let free = numbered(&self.dir, &name, "md")
+                .find(|path| !path.exists())
+                .expect("a sequência não termina");
+            fs::copy(&path, free).context("não foi possível guardar a versão anterior")?;
+        }
+        if text.trim().is_empty() {
+            return fs::remove_file(path).context("não foi possível atualizar o projeto");
+        }
+        self.write(stage, text)
     }
 
     /// Remove a pasta se ela só tem o `projeto.json`. Devolve se removeu.
@@ -196,6 +221,14 @@ impl Project {
     }
 }
 
+/// `nome.ext`, `nome-2.ext`, `nome-3.ext`...
+fn numbered(dir: &Path, name: &str, extension: &str) -> impl Iterator<Item = PathBuf> {
+    (1..).map(move |n| match n {
+        1 => dir.join(format!("{name}.{extension}")),
+        n => dir.join(format!("{name}-{n}.{extension}")),
+    })
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp = path.with_extension("tmp");
     fs::write(&temp, bytes)
@@ -210,6 +243,10 @@ pub fn title_from(text: &str) -> String {
         .split_inclusive(['.', '?', '!', '\n'])
         .next()
         .unwrap_or_default();
+    let sentence = match sentence.split_once(": ") {
+        Some((label, said)) if label.starts_with("Pessoa ") => said,
+        _ => sentence,
+    };
     let mut words = sentence.split_whitespace();
     let mut title = words.by_ref().take(WORDS).collect::<Vec<_>>().join(" ");
     title.truncate(title.trim_end_matches(['.', ',', ';', ':']).len());
@@ -237,7 +274,13 @@ mod tests {
         assert!(a.next_audio().ends_with("audio-2.aac"));
 
         a.write(Stage::Polished, "v1").unwrap();
-        a.back_up(Stage::Polished).unwrap();
+        a.replace(Stage::Polished, "segunda").unwrap();
+        a.replace(Stage::Polished, "segunda").unwrap(); // igual: não gera cópia
+        a.replace(Stage::Polished, "terceira").unwrap();
+        assert_eq!(a.read(Stage::Polished).unwrap(), "terceira");
+        let second = a.dir().join("lapidado.anterior-2.md");
+        assert_eq!(fs::read_to_string(second).unwrap(), "segunda");
+        assert!(!a.dir().join("lapidado.anterior-3.md").exists());
         let backup = a.dir().join("lapidado.anterior.md");
         assert_eq!(fs::read_to_string(backup).unwrap(), "v1");
 
@@ -261,6 +304,10 @@ mod tests {
         assert_eq!(
             title_from("um dois três quatro cinco seis sete, oito"),
             "um dois três quatro cinco seis sete…"
+        );
+        assert_eq!(
+            title_from("Pessoa 1: Vai passar por onde?"),
+            "Vai passar por onde?"
         );
         assert_eq!(title_from("  "), "");
     }

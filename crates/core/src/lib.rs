@@ -1,9 +1,11 @@
 //! Tudo que não é interface: captura, fala, modelos, LLMs e projetos em disco.
 
 pub mod audio;
+pub mod conversation;
 pub mod llm;
 pub mod models;
 pub mod project;
+pub mod speakers;
 pub mod speech;
 
 /// O que acontece durante uma gravação, na ordem em que acontece.
@@ -11,10 +13,20 @@ pub mod speech;
 pub enum Event {
     /// Volume do trecho mais recente, de 0 a 1.
     Level(f32),
-    /// Hipótese do trecho que ainda está sendo falado; substitui a anterior.
+    /// Hipótese do bloco em andamento; substitui a anterior.
     Partial(String),
-    /// Trecho concluído. `pause` é o silêncio, em segundos, desde o trecho anterior.
+    /// Bloco concluído. `pause` é o silêncio, em segundos, desde o bloco anterior.
     Final { text: String, pause: f32 },
+    /// Versão mais precisa do bloco `block`, contando os `Final` a partir de zero.
+    /// Vazia quando o bloco era só ruído e foi para [`Event::Background`].
+    Reviewed { block: usize, text: String },
+    /// Fala de alguém que não parece estar falando com o app, `at` segundos após o início.
+    Background { text: String, at: f32 },
+    /// A revisão chegou a este ponto do áudio, em segundos.
+    Processed(f32),
+    /// Texto da gravação inteira com as falas separadas por pessoa; substitui todos os blocos.
+    /// Só acontece quando mais de uma pessoa falou.
+    Conversation(String),
     /// A captura ou a gravação do arquivo falhou.
     Error(String),
     /// Áudio salvo e último trecho transcrito. É sempre o último evento.
@@ -23,9 +35,14 @@ pub enum Event {
 
 pub type Sink = std::sync::Arc<dyn Fn(Event) + Send + Sync>;
 
+/// Silêncio, em segundos, que separa parágrafos.
+pub const PARAGRAPH_PAUSE: f32 = 2.0;
+
 /// Junta um trecho ao texto; uma pausa longa abre um novo parágrafo.
 pub fn append(text: &mut String, segment: &str, pause: f32) {
-    const PARAGRAPH_PAUSE: f32 = 2.0;
+    if segment.trim().is_empty() {
+        return;
+    }
     if !text.is_empty() {
         text.push_str(if pause >= PARAGRAPH_PAUSE {
             "\n\n"
