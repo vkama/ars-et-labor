@@ -68,8 +68,20 @@ pub fn ensure_reviewer(dir: &Path, progress: impl Fn(Progress)) -> Result<PathBu
     ensure_archive(dir, "asr-models", REVIEWER, REVIEWER_SHA256, progress)
 }
 
+/// Impede que o app e o servidor MCP baixem os modelos ao mesmo tempo, um sobre o outro.
+/// Vale até o arquivo devolvido ser descartado.
+fn lock(dir: &Path) -> Result<File> {
+    let file = File::create(dir.join("download.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
 fn ensure_file(dir: &Path, release: &str, name: &str, sha256: &str) -> Result<PathBuf> {
     let target = dir.join(name);
+    if target.exists() {
+        return Ok(target);
+    }
+    let _lock = lock(dir)?;
     if !target.exists() {
         let part = dir.join(format!("{name}.part"));
         download(&format!("{release}/{name}"), sha256, &part, |_| {})?;
@@ -86,6 +98,10 @@ fn ensure_archive(
     progress: impl Fn(Progress),
 ) -> Result<PathBuf> {
     let target = dir.join(name);
+    if target.exists() {
+        return Ok(target);
+    }
+    let _lock = lock(dir)?;
     if !target.exists() {
         let part = dir.join(format!("{name}.part"));
         download(&format!("{release}/{name}.tar.bz2"), sha256, &part, |f| {

@@ -1,8 +1,9 @@
 use crate::theme;
 use anyhow::Context as _;
 use ars_core::{
-    Event, append,
+    Event, Mode,
     audio::{Recording, Reprocessing},
+    draft::{Draft, append_background},
     llm::{self, Provider},
     models::{self, Progress},
     project::{self, Project, Stage},
@@ -31,6 +32,7 @@ actions!(
         ToggleRecording,
         Polish,
         Reprocess,
+        Import,
         NewProject,
         ToggleSidebar
     ]
@@ -41,14 +43,22 @@ const PAGE_WIDTH: Pixels = px(720.);
 
 pub fn bind_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    let [record, polish, redo, new, sidebar] = ["cmd-r", "cmd-l", "cmd-shift-r", "cmd-n", "cmd-b"];
+    let [record, polish, redo, import, new, sidebar] =
+        ["cmd-r", "cmd-l", "cmd-shift-r", "cmd-o", "cmd-n", "cmd-b"];
     #[cfg(not(target_os = "macos"))]
-    let [record, polish, redo, new, sidebar] =
-        ["ctrl-r", "ctrl-l", "ctrl-shift-r", "ctrl-n", "ctrl-b"];
+    let [record, polish, redo, import, new, sidebar] = [
+        "ctrl-r",
+        "ctrl-l",
+        "ctrl-shift-r",
+        "ctrl-o",
+        "ctrl-n",
+        "ctrl-b",
+    ];
     cx.bind_keys([
         KeyBinding::new(record, ToggleRecording, None),
         KeyBinding::new(polish, Polish, None),
         KeyBinding::new(redo, Reprocess, None),
+        KeyBinding::new(import, Import, None),
         KeyBinding::new(new, NewProject, None),
         KeyBinding::new(sidebar, ToggleSidebar, None),
     ]);
@@ -69,9 +79,13 @@ enum Phase {
     Reprocessing(Redo),
 }
 
-/// Transcrição sendo refeita. Nada vai para o disco até ela terminar bem.
+/// Transcrição sendo refeita, ou áudio sendo importado. O projeto só muda se terminar bem.
 struct Redo {
     job: Reprocessing,
+    /// Áudio provisório, se for uma importação.
+    import: Option<PathBuf>,
+    /// Duração do áudio, quando conhecida.
+    length: Option<f32>,
     background: String,
     /// Fração do áudio já revisada.
     done: f32,
@@ -79,32 +93,30 @@ struct Redo {
     abandoned: bool,
 }
 
-fn append_background(all: &mut String, text: &str, at: f32) {
-    let at = at as u32;
-    let line = format!("[{:02}:{:02}] {text}", at / 60, at % 60);
-    append(all, &line, f32::INFINITY);
-}
-
 pub struct Workspace {
     root: PathBuf,
     projects: Vec<Project>,
     current: Option<Project>,
     stage: Stage,
+    /// Modo do próximo projeto; um projeto aberto tem o seu.
+    new_mode: Mode,
     editor: Entity<TextareaState>,
     unsaved: bool,
+    /// O que o app leu ou salvou por último no arquivo aberto.
+    on_disk: String,
     save_task: Option<Task<()>>,
 
     engine: Option<Arc<Engine>>,
     phase: Phase,
-    /// Texto que já existia no projeto e blocos desta gravação, com a pausa antes de cada um.
-    live_base: String,
-    live_blocks: Vec<(String, f32)>,
+    live: Draft,
     live_partial: String,
     live_scroll: ScrollHandle,
     last_live_save: Instant,
     levels: VecDeque<f32>,
     /// Preparo do modelo de revisão; `None` quando pronto ou indisponível.
     reviewer: Option<Progress>,
+    /// Verdadeiro até a revisão carregar ou falhar.
+    reviewer_pending: bool,
 
     provider: Provider,
     /// Pasta do projeto sendo lapidado; o usuário pode abrir outro enquanto espera.
@@ -127,6 +139,11 @@ impl Workspace {
             this.flush(cx);
             async {}
         });
+        let activated = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.refresh(window, cx);
+            }
+        });
         let (root, notice) = match project::default_root() {
             Ok(root) => (root, None),
             Err(error) => (PathBuf::from("Ars et Labor"), Some(error.to_string())),
@@ -138,24 +155,26 @@ impl Workspace {
             root,
             current: None,
             stage: Stage::Transcript,
+            new_mode: Mode::default(),
             editor,
             unsaved: false,
+            on_disk: String::new(),
             save_task: None,
             engine: None,
             phase: Phase::Loading(None),
-            live_base: String::new(),
-            live_blocks: Vec::new(),
+            live: Draft::default(),
             live_partial: String::new(),
             live_scroll: ScrollHandle::new(),
             last_live_save: Instant::now(),
             levels: VecDeque::from(vec![0.0; BARS]),
             reviewer: None,
+            reviewer_pending: false,
             provider: Provider::Claude,
             polishing: None,
             notice,
             sidebar_open: true,
             focus,
-            _subscriptions: vec![edited, quitting],
+            _subscriptions: vec![edited, quitting, activated],
         };
         this.load_engine(cx);
         this
@@ -201,6 +220,7 @@ impl Workspace {
         let Some(engine) = self.engine.clone() else {
             return;
         };
+        self.reviewer_pending = true;
         let (tx, rx) = async_channel::unbounded();
         let work = cx.background_spawn(async move {
             let dir = models::ensure_reviewer(&models::default_dir()?, |p| {
@@ -218,21 +238,12 @@ impl Workspace {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.reviewer = None;
+                this.reviewer_pending = false;
                 this.report(result.context("a revisão está desligada"), cx);
                 cx.notify();
             });
         })
         .detach();
-    }
-
-    fn live_text(&self) -> String {
-        let mut text = self.live_base.clone();
-        for (i, (block, pause)) in self.live_blocks.iter().enumerate() {
-            // Continuar um projeto sempre abre um parágrafo.
-            let pause = if i == 0 { f32::INFINITY } else { *pause };
-            append(&mut text, block, pause);
-        }
-        text
     }
 
     fn save_live(&mut self, project: &Project, text: &str, cx: &mut Context<Self>) {
@@ -267,10 +278,39 @@ impl Workspace {
         if std::mem::take(&mut self.unsaved)
             && let Some(project) = &self.current
         {
-            let text = self.editor.read(cx).value();
-            let result = project.write(self.stage, &text);
-            self.report(result, cx);
+            let text = self.editor.read(cx).value().to_string();
+            let result = project.read(self.stage).and_then(|current| {
+                if current == self.on_disk {
+                    project.write(self.stage, &text)
+                } else {
+                    // Mudou por fora, como pelo servidor MCP: guarda aquela versão antes.
+                    project.replace(self.stage, &text)
+                }
+            });
+            if self.report(result, cx).is_some() {
+                self.on_disk = text;
+            }
         }
+    }
+
+    /// Mostra o que mudou em disco enquanto a janela estava em segundo plano.
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_live() {
+            return;
+        }
+        self.projects = project::list(&self.root);
+        if let Some(dir) = self.current.as_ref().map(|p| p.dir())
+            && let Some(project) = self.projects.iter().find(|p| p.dir() == dir).cloned()
+        {
+            let changed = project
+                .read(self.stage)
+                .is_ok_and(|text| text != self.on_disk);
+            self.current = Some(project.clone());
+            if changed && !self.unsaved {
+                self.show(Some(project), self.stage, window, cx);
+            }
+        }
+        cx.notify();
     }
 
     fn report<T>(&mut self, result: anyhow::Result<T>, cx: &mut Context<Self>) -> Option<T> {
@@ -306,6 +346,7 @@ impl Workspace {
         };
         self.current = project;
         self.stage = stage;
+        self.on_disk = text.clone();
         self.editor
             .update(cx, |editor, cx| editor.set_value(text, window, cx));
         cx.notify();
@@ -351,6 +392,30 @@ impl Workspace {
         cx.notify();
     }
 
+    fn mode(&self) -> Mode {
+        self.current.as_ref().map_or(self.new_mode, Project::mode)
+    }
+
+    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        if self.is_live() || mode == self.mode() {
+            return;
+        }
+        self.notice = None;
+        match self.current.clone() {
+            Some(project) => {
+                self.update_project(project.dir(), cx, |p| p.set_mode(mode));
+                if self.notice.is_none() && !project.audios().is_empty() {
+                    self.notice = Some(format!(
+                        "{}: vale para o que vier agora. Para refazer o que já foi gravado, use ↻.",
+                        mode.label()
+                    ));
+                }
+            }
+            None => self.new_mode = mode,
+        }
+        cx.notify();
+    }
+
     // --- Gravação ---------------------------------------------------------------------------
 
     fn toggle_recording(
@@ -389,13 +454,13 @@ impl Workspace {
         self.flush(cx);
         let project = match &self.current {
             Some(project) => project.clone(),
-            None => Project::create(&self.root)?,
+            None => Project::create(&self.root, self.new_mode)?,
         };
         let text = project.read(Stage::Transcript)?;
 
         let (tx, rx) = async_channel::unbounded();
         let sink = Arc::new(move |event| drop(tx.try_send(event)));
-        let recording = match Recording::start(project.next_audio(), engine, sink) {
+        let recording = match Recording::start(project.next_audio(), project.mode(), engine, sink) {
             Ok(recording) => recording,
             Err(error) => {
                 project.remove_if_empty();
@@ -422,8 +487,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.live_base = base;
-        self.live_blocks.clear();
+        self.live = Draft::new(base);
         self.live_partial.clear();
         self.live_scroll.scroll_to_bottom();
         cx.spawn_in(window, async move |this, cx| {
@@ -462,13 +526,15 @@ impl Workspace {
         self.flush(cx);
         let (tx, rx) = async_channel::unbounded();
         let sink = Arc::new(move |event| drop(tx.try_send(event)));
-        let started = Reprocessing::start(project.audios(), engine, sink);
+        let started = Reprocessing::start(project.audios(), project.mode(), engine, sink);
         let Some(job) = self.report(started, cx) else {
             return;
         };
         self.show(Some(project), Stage::Transcript, window, cx);
         self.phase = Phase::Reprocessing(Redo {
             job,
+            import: None,
+            length: self.current.as_ref().map(Project::seconds),
             background: String::new(),
             done: 0.0,
             abandoned: false,
@@ -477,8 +543,113 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Escolhe arquivos de áudio para incorporar ao projeto aberto, ou a um novo.
+    fn choose_import(&mut self, _: &Import, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_live() {
+            return;
+        }
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Importar".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(chosen) = chosen.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(Some(paths)) = this.report(chosen, cx) {
+                    this.import(paths, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn import(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_live() || paths.is_empty() {
+            return;
+        }
+        if !matches!(self.phase, Phase::Ready) || self.reviewer_pending {
+            self.notice = Some("Os modelos de fala ainda não estão prontos para importar.".into());
+        } else {
+            self.notice = None;
+            let started = self.start_import(paths, window, cx);
+            self.report(started, cx);
+        }
+        cx.notify();
+    }
+
+    fn start_import(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let Some(engine) = self.engine.clone() else {
+            return Ok(());
+        };
+        self.flush(cx);
+        let project = match &self.current {
+            Some(project) => project.clone(),
+            None => Project::create(&self.root, self.new_mode)?,
+        };
+        let text = project.read(Stage::Transcript)?;
+        let file = project.import_file();
+        let (tx, rx) = async_channel::unbounded();
+        let sink = Arc::new(move |event| drop(tx.try_send(event)));
+        let job = match Reprocessing::import(paths, &file, project.mode(), engine, sink) {
+            Ok(job) => job,
+            Err(error) => {
+                project.discard_import(&file);
+                return Err(error);
+            }
+        };
+        if self.current.is_none() {
+            self.projects.insert(0, project.clone());
+        }
+        self.show(Some(project), Stage::Transcript, window, cx);
+        self.phase = Phase::Reprocessing(Redo {
+            job,
+            import: Some(file),
+            length: None,
+            background: String::new(),
+            done: 0.0,
+            abandoned: false,
+        });
+        self.follow(rx, text, window, cx);
+        Ok(())
+    }
+
+    fn finish_import(
+        &mut self,
+        redo: Redo,
+        file: &std::path::Path,
+        seconds: f32,
+        project: &Project,
+        cx: &mut Context<Self>,
+    ) {
+        if redo.abandoned {
+            self.notice
+                .get_or_insert("Importação cancelada. Nada mudou.".into());
+            if project.discard_import(file) {
+                self.projects.retain(|p| p.dir() != project.dir());
+                self.current = None;
+            }
+            return;
+        }
+        let text = self.live.text();
+        self.update_project(project.dir(), cx, |p| {
+            p.commit_import(file, &text, &redo.background, seconds)
+        });
+        if self.live.is_silent() && self.notice.is_none() {
+            self.notice = Some("Não ouvi nenhuma fala. O áudio foi salvo mesmo assim.".into());
+        }
+    }
+
     fn finish_reprocessing(&mut self, redo: Redo, project: &Project, cx: &mut Context<Self>) {
-        let text = self.live_text();
+        let text = self.live.text();
         if redo.abandoned {
             self.notice
                 .get_or_insert("Cancelado. A transcrição continua como estava.".into());
@@ -500,6 +671,8 @@ impl Workspace {
             return;
         };
         match event {
+            // Numa importação, o áudio passa rápido demais para fazer sentido na tela.
+            Event::Level(_) if matches!(self.phase, Phase::Reprocessing(_)) => return,
             Event::Level(level) => {
                 self.levels.pop_front();
                 self.levels.push_back(level);
@@ -509,23 +682,20 @@ impl Workspace {
                 self.live_scroll.scroll_to_bottom();
                 // Um bloco pode durar bastante; não deixa muita fala só na memória.
                 if self.last_live_save.elapsed() > Duration::from_secs(5) {
-                    let mut text = self.live_text();
-                    append(&mut text, &self.live_partial, 0.0);
+                    let text = self.live.text_with(&self.live_partial);
                     self.save_live(&project, &text, cx);
                 }
             }
             Event::Final { text, pause } => {
                 self.live_partial.clear();
-                self.live_blocks.push((text, pause));
+                self.live.push(text, pause);
                 self.live_scroll.scroll_to_bottom();
-                let text = self.live_text();
+                let text = self.live.text();
                 self.save_live(&project, &text, cx);
             }
             Event::Reviewed { block, text } => {
-                if let Some(slot) = self.live_blocks.get_mut(block) {
-                    slot.0 = text;
-                }
-                let text = self.live_text();
+                self.live.review(block, text);
+                let text = self.live.text();
                 self.save_live(&project, &text, cx);
             }
             Event::Background { text, at } => {
@@ -540,13 +710,20 @@ impl Workspace {
                 }
             }
             Event::Processed(seconds) => {
+                if let Phase::Reprocessing(redo) = &mut self.phase
+                    && let Some(length) = redo.length
+                {
+                    redo.done = (seconds / length.max(1.0)).min(1.0);
+                }
+            }
+            Event::Length(seconds) => {
                 if let Phase::Reprocessing(redo) = &mut self.phase {
-                    redo.done = (seconds / project.seconds().max(1.0)).min(1.0);
+                    redo.length = Some(seconds);
                 }
             }
             Event::Conversation(text) => {
-                self.live_blocks = vec![(text, f32::INFINITY)];
-                let text = self.live_text();
+                self.live.replace_all(text);
+                let text = self.live.text();
                 self.save_live(&project, &text, cx);
             }
             Event::Error(error) => {
@@ -563,13 +740,19 @@ impl Workspace {
                 let phase = std::mem::replace(&mut self.phase, Phase::Ready);
                 self.live_partial.clear();
                 self.levels.iter_mut().for_each(|l| *l = 0.0);
-                if let Phase::Reprocessing(redo) = phase {
+                if let Phase::Reprocessing(mut redo) = phase {
+                    if let Some(file) = redo.import.take() {
+                        self.finish_import(redo, &file, seconds, &project, cx);
+                        let project = self.current.clone();
+                        self.show(project, Stage::Transcript, window, cx);
+                        return;
+                    }
                     self.finish_reprocessing(redo, &project, cx);
                     self.show(Some(project), Stage::Transcript, window, cx);
                     return;
                 }
                 self.update_project(project.dir(), cx, |p| p.add_seconds(seconds));
-                let text = self.live_text();
+                let text = self.live.text();
                 if !text.is_empty() {
                     self.save_live(&project, &text, cx);
                 }
@@ -577,8 +760,7 @@ impl Workspace {
                     let title = project::title_from(&text);
                     self.update_project(project.dir(), cx, |p| p.set_title(&title));
                 }
-                if self.live_blocks.iter().all(|(text, _)| text.is_empty()) && self.notice.is_none()
-                {
+                if self.live.is_silent() && self.notice.is_none() {
                     self.notice =
                         Some("Não ouvi nenhuma fala. O áudio foi salvo mesmo assim.".into());
                 }
@@ -616,10 +798,10 @@ impl Workspace {
             return;
         };
         let dir = project.dir().to_path_buf();
-        let provider = self.provider;
+        let (provider, mode) = (self.provider, project.mode());
         self.notice = None;
         self.polishing = Some(dir.clone());
-        let work = cx.background_spawn(async move { llm::polish(provider, &transcript) });
+        let work = cx.background_spawn(async move { llm::polish(provider, mode, &transcript) });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -840,7 +1022,14 @@ impl Workspace {
                 Phase::Unavailable => {
                     "O modelo de fala não carregou. Clique no microfone para tentar de novo."
                 }
-                _ => "Grave e pense alto. A gente arruma depois.",
+                _ => match self.new_mode {
+                    Mode::Dictation => {
+                        "Grave e pense alto, ou solte arquivos de áudio aqui. A gente arruma depois."
+                    }
+                    Mode::Meeting => {
+                        "Deixe o microfone perto de todos, ou solte a gravação aqui. No fim, as falas saem separadas por pessoa."
+                    }
+                },
             };
             return div()
                 .flex_1()
@@ -867,7 +1056,7 @@ impl Workspace {
         };
 
         let body = if self.is_live() {
-            let live_text = self.live_text();
+            let live_text = self.live.text();
             let mut paragraphs: Vec<&str> = live_text.split("\n\n").collect();
             let last = paragraphs.pop().unwrap_or_default();
             let partial = if last.is_empty() || self.live_partial.is_empty() {
@@ -897,6 +1086,9 @@ impl Workspace {
                     div()
                         .text_color(theme.muted_foreground)
                         .child(match self.phase {
+                            Phase::Reprocessing(Redo {
+                                import: Some(_), ..
+                            }) => "Ouvindo o áudio…",
                             Phase::Reprocessing(_) => "Ouvindo a gravação de novo…",
                             _ => "Ouvindo…",
                         })
@@ -965,6 +1157,28 @@ impl Workspace {
         )
     }
 
+    fn render_modes(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let live = self.is_live();
+        let current = self.mode();
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .children(Mode::ALL.map(|mode| {
+                Button::new(mode.label())
+                    .ghost()
+                    .small()
+                    .label(mode.label())
+                    .tooltip(match mode {
+                        Mode::Dictation => "Você fala com o app; conversas ao longe ficam de fora",
+                        Mode::Meeting => "Várias pessoas conversando, separadas no fim",
+                    })
+                    .selected(mode == current)
+                    .disabled(live)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx)))
+            }))
+    }
+
     fn render_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let (icon, tooltip, enabled) = match self.phase {
@@ -997,7 +1211,14 @@ impl Workspace {
             }
             Phase::Finishing => "Revisando…".into(),
             Phase::Reprocessing(redo) if redo.abandoned => "Cancelando…".into(),
-            Phase::Reprocessing(redo) => format!("Refazendo {:.0}%", redo.done * 100.),
+            Phase::Reprocessing(redo) => {
+                let doing = if redo.import.is_some() {
+                    "Importando"
+                } else {
+                    "Refazendo"
+                };
+                format!("{doing} {:.0}%", redo.done * 100.)
+            }
         };
         let button_color = if recording {
             theme::recording()
@@ -1039,6 +1260,7 @@ impl Workspace {
                             })),
                     )
             }))
+            .child(self.render_modes(cx))
             .child(
                 div()
                     .flex()
@@ -1083,6 +1305,25 @@ impl Workspace {
                             .text_color(theme.muted_foreground)
                             .child(status),
                     )
+                    .when(!self.is_live(), |dock| {
+                        dock.child(
+                            Button::new("import")
+                                .ghost()
+                                .small()
+                                .icon(gpui_kit::assets::IconName::Import)
+                                .tooltip(if self.current.is_some() {
+                                    "Importar áudios para este projeto (Ctrl+O)"
+                                } else {
+                                    "Importar áudios (Ctrl+O)"
+                                })
+                                .disabled(
+                                    !matches!(self.phase, Phase::Ready) || self.reviewer_pending,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.choose_import(&Import, window, cx)
+                                })),
+                        )
+                    })
                     .when(self.current.is_some() && !self.is_live(), |dock| {
                         dock.child(div().w(px(1.)).h_6().bg(theme.border))
                             .child(
@@ -1105,7 +1346,7 @@ impl Workspace {
                                     .primary()
                                     .small()
                                     .label(if working { "Lapidando…" } else { "Lapidar" })
-                                    .tooltip("Corrigir o ditado com a LLM (Ctrl+L)")
+                                    .tooltip("Corrigir o texto com a LLM (Ctrl+L)")
                                     .loading(working)
                                     .disabled(!self.can_polish(cx))
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1124,6 +1365,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_recording))
             .on_action(cx.listener(Self::polish))
             .on_action(cx.listener(Self::reprocess))
+            .on_action(cx.listener(Self::choose_import))
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().accent))
+            .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
+                this.import(dropped.paths().to_vec(), window, cx)
+            }))
             .on_action(cx.listener(Self::new_project))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.sidebar_open = !this.sidebar_open;

@@ -1,0 +1,16 @@
+[package]
+name = "ars-mcp"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ars-core = { path = "../core" }
+rmcp = { version = "3.17", default-features = false, features = ["macros", "server", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+tempfile = "3"

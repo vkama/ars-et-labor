@@ -2,9 +2,9 @@
 //!
 //! Com um `.aac`, refaz a transcrição como o botão do app.
 //!
-//! `cargo run -p ars-core --release --example transcribe -- fala.wav [--live] [--polish] [--no-review]`
+//! `cargo run -p ars-core --release --example transcribe -- fala.wav [--meeting] [--live] [--polish] [--no-review]`
 
-use ars_core::{Event, append, audio, llm, models, speech::Engine};
+use ars_core::{Event, Mode, append, audio, llm, models, speech::Engine};
 use std::{
     sync::{Arc, mpsc},
     thread,
@@ -13,6 +13,11 @@ use std::{
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = if args.iter().any(|a| a == "--meeting") {
+        Mode::Meeting
+    } else {
+        Mode::Dictation
+    };
     let live = args.iter().any(|a| a == "--live");
 
     let started = Instant::now();
@@ -35,7 +40,15 @@ fn main() -> anyhow::Result<()> {
         let rate = wave.sample_rate() as u32;
         let samples = wave.samples().to_vec();
         let (audio_tx, audio_rx) = mpsc::channel();
-        audio::spawn_pipeline(Some(&out), rate, audio_rx, engine, sink, Arc::default())?;
+        audio::spawn_pipeline(
+            Some(&out),
+            rate,
+            audio_rx,
+            mode,
+            engine,
+            sink,
+            Arc::default(),
+        )?;
         thread::spawn(move || {
             for block in samples.chunks(rate as usize / 50) {
                 let _ = audio_tx.send(block.to_vec());
@@ -46,13 +59,13 @@ fn main() -> anyhow::Result<()> {
         });
     } else {
         let paths = files.into_iter().map(Into::into).collect();
-        audio::Reprocessing::start(paths, engine, sink)?;
+        audio::Reprocessing::start(paths, mode, engine, sink)?;
     }
 
     let mut blocks: Vec<(String, f32)> = Vec::new();
     for event in events {
         match event {
-            Event::Level(_) | Event::Processed(_) => {}
+            Event::Level(_) | Event::Processed(_) | Event::Length(_) => {}
             Event::Partial(t) => eprintln!("[{:5.1?}] … {t}", started.elapsed()),
             Event::Final { text: t, pause } => {
                 eprintln!("[{:5.1?}] ✓ {t} (pausa {pause:.1}s)", started.elapsed());
@@ -90,7 +103,7 @@ fn main() -> anyhow::Result<()> {
             println!(
                 "\n--- {}\n{:?}",
                 provider.label(),
-                llm::polish(provider, &text)
+                llm::polish(provider, mode, &text)
             );
         }
     }

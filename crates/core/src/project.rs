@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! Documentos/Ars et Labor/2026-12-25 14h12m07/
-//!   projeto.json      título, data e duração
+//!   projeto.json      título, data, duração e modo
 //!   audio.aac         gravação original (audio-2.aac, ... se continuar depois)
 //!   transcricao.md    o que foi dito
 //!   lapidado.md       versão corrigida pela LLM
@@ -10,6 +10,7 @@
 //!   ao-fundo.md       conversas próximas, separadas da transcrição
 //! ```
 
+use crate::Mode;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -52,6 +53,9 @@ struct Meta {
     created: chrono::DateTime<chrono::Local>,
     #[serde(default)]
     seconds: f32,
+    /// Ausente em projetos de antes de os modos existirem.
+    #[serde(default)]
+    mode: Option<Mode>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -82,8 +86,13 @@ pub fn list(root: &Path) -> Vec<Project> {
     projects
 }
 
+/// Projeto pelo nome da pasta. Só encontra o que [`list`] mostra, nunca um caminho qualquer.
+pub fn find(root: &Path, id: &str) -> Option<Project> {
+    list(root).into_iter().find(|p| p.id() == id)
+}
+
 impl Project {
-    pub fn create(root: &Path) -> Result<Self> {
+    pub fn create(root: &Path, mode: Mode) -> Result<Self> {
         let created = chrono::Local::now();
         let name = created.format("%Y-%m-%d %Hh%Mm%S").to_string();
         fs::create_dir_all(root)?;
@@ -102,6 +111,7 @@ impl Project {
                 title: String::new(),
                 created,
                 seconds: 0.0,
+                mode: Some(mode),
             },
         };
         project.save_meta()?;
@@ -110,11 +120,28 @@ impl Project {
 
     fn open(dir: PathBuf) -> Result<Self> {
         let meta = serde_json::from_slice(&fs::read(dir.join("projeto.json"))?)?;
-        Ok(Self { dir, meta })
+        let mut project = Self { dir, meta };
+        if project.meta.mode.is_none() {
+            // Antes dos modos, toda gravação com mais de uma pessoa saía marcada.
+            let transcript = project.read(Stage::Transcript).unwrap_or_default();
+            let marked = transcript.lines().any(|l| l.starts_with("Pessoa 1: "));
+            project.meta.mode = Some(if marked {
+                Mode::Meeting
+            } else {
+                Mode::Dictation
+            });
+        }
+        Ok(project)
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Nome da pasta, único entre os projetos.
+    pub fn id(&self) -> String {
+        let name = self.dir.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
     }
 
     pub fn title(&self) -> &str {
@@ -140,13 +167,33 @@ impl Project {
     }
 
     pub fn set_title(&mut self, title: &str) -> Result<()> {
+        self.reload_meta();
         self.meta.title = title.trim().to_owned();
         self.save_meta()
     }
 
+    /// Como a próxima gravação, ou a transcrição refeita, trata as vozes.
+    pub fn mode(&self) -> Mode {
+        self.meta.mode.unwrap_or_default()
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) -> Result<()> {
+        self.reload_meta();
+        self.meta.mode = Some(mode);
+        self.save_meta()
+    }
+
     pub fn add_seconds(&mut self, seconds: f32) -> Result<()> {
+        self.reload_meta();
         self.meta.seconds += seconds;
         self.save_meta()
+    }
+
+    /// O app e o servidor MCP podem estar abertos juntos: vale o que está em disco.
+    fn reload_meta(&mut self) {
+        if let Ok(fresh) = Self::open(self.dir.clone()) {
+            self.meta = fresh.meta;
+        }
     }
 
     /// Caminho livre para a próxima gravação.
@@ -161,6 +208,43 @@ impl Project {
         numbered(&self.dir, "audio", "aac")
             .take_while(|path| path.exists())
             .collect()
+    }
+
+    /// Onde fica o áudio de uma importação até ela terminar bem.
+    pub fn import_file(&self) -> PathBuf {
+        self.dir
+            .join(format!("importando-{}.tmp", std::process::id()))
+    }
+
+    /// Conclui uma importação: o áudio vira mais uma gravação do projeto. `transcript` é o texto
+    /// inteiro, com o que já existia; `background` é só o que há de novo.
+    pub fn commit_import(
+        &mut self,
+        file: &Path,
+        transcript: &str,
+        background: &str,
+        seconds: f32,
+    ) -> Result<()> {
+        fs::rename(file, self.next_audio()).context("não foi possível guardar o áudio")?;
+        self.add_seconds(seconds)?;
+        if !transcript.trim().is_empty() {
+            self.write(Stage::Transcript, transcript)?;
+            if !self.has_title() {
+                self.set_title(&title_from(transcript))?;
+            }
+        }
+        if !background.trim().is_empty() {
+            let mut all = self.read(Stage::Background)?;
+            crate::append(&mut all, background, f32::INFINITY);
+            self.write(Stage::Background, &all)?;
+        }
+        Ok(())
+    }
+
+    /// Desiste de uma importação. Devolve se o projeto, que só existia para ela, foi removido.
+    pub fn discard_import(&self, file: &Path) -> bool {
+        let _ = fs::remove_file(file);
+        self.remove_if_empty()
     }
 
     /// Duração somada das gravações.
@@ -188,7 +272,7 @@ impl Project {
     /// `<nome>.anterior.md`, `<nome>.anterior-2.md`..., sem nunca substituir uma mais antiga.
     pub fn replace(&self, stage: Stage, text: &str) -> Result<()> {
         let old = self.read(stage)?;
-        if old == text {
+        if old == text || (text.trim().is_empty() && !self.has(stage)) {
             return Ok(());
         }
         let path = self.dir.join(stage.file());
@@ -263,8 +347,8 @@ mod tests {
     #[test]
     fn round_trip() {
         let root = tempfile::tempdir().unwrap();
-        let mut a = Project::create(root.path()).unwrap();
-        let b = Project::create(root.path()).unwrap();
+        let mut a = Project::create(root.path(), Mode::Dictation).unwrap();
+        let b = Project::create(root.path(), Mode::Dictation).unwrap();
         assert_ne!(a.dir(), b.dir());
         assert_eq!(a.read(Stage::Polished).unwrap(), "");
         a.write(Stage::Transcript, "olá, ação").unwrap();
@@ -290,9 +374,67 @@ mod tests {
         assert_eq!(listed[1].title(), "Teste");
         assert_eq!(listed[1].read(Stage::Transcript).unwrap(), "olá de novo");
 
+        // Outra cópia do mesmo projeto não desfaz a mudança da primeira.
+        let mut stale = find(root.path(), &a.id()).unwrap();
+        a.set_title("Novo").unwrap();
+        stale.add_seconds(3.0).unwrap();
+        assert_eq!(stale.title(), "Novo");
+        assert!(find(root.path(), "..").is_none());
+        a.replace(Stage::Background, "  ").unwrap();
+        assert!(!a.has(Stage::Background));
+
         assert!(!a.remove_if_empty());
         assert!(b.remove_if_empty());
         assert_eq!(list(root.path()).len(), 1);
+    }
+
+    #[test]
+    fn imports_are_all_or_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut project = Project::create(root.path(), Mode::Dictation).unwrap();
+        let file = project.import_file();
+        fs::write(&file, b"aac").unwrap();
+        assert!(project.audios().is_empty());
+        project
+            .commit_import(&file, "Oi, tudo bem?", "", 4.0)
+            .unwrap();
+        assert!(!file.exists());
+        assert_eq!(project.audios().len(), 1);
+        assert_eq!((project.title(), project.seconds()), ("Oi, tudo bem?", 4.0));
+        assert!(!project.has(Stage::Background));
+
+        fs::write(&file, b"aac").unwrap();
+        assert!(!project.discard_import(&file));
+        assert_eq!(project.audios().len(), 1);
+
+        let new = Project::create(root.path(), Mode::Dictation).unwrap();
+        fs::write(new.import_file(), b"aac").unwrap();
+        assert!(new.discard_import(&new.import_file()));
+        assert!(!new.dir().exists());
+    }
+
+    #[test]
+    fn mode_is_kept_and_guessed_for_old_projects() {
+        let root = tempfile::tempdir().unwrap();
+        let reopen = |p: &Project| find(root.path(), &p.id()).unwrap();
+        let mut project = Project::create(root.path(), Mode::Meeting).unwrap();
+        assert_eq!(reopen(&project).mode(), Mode::Meeting);
+        project.set_mode(Mode::Dictation).unwrap();
+        assert_eq!(reopen(&project).mode(), Mode::Dictation);
+
+        let old = r#"{"title":"","created":"2026-12-25T14:12:07-03:00","seconds":3.0}"#;
+        fs::write(project.dir().join("projeto.json"), old).unwrap();
+        project
+            .write(Stage::Transcript, "Oi. Pessoa 1: não é marcação.")
+            .unwrap();
+        assert_eq!(reopen(&project).mode(), Mode::Dictation);
+        project
+            .write(
+                Stage::Transcript,
+                "Antes.\n\nPessoa 1: Oi.\n\nPessoa 2: Olá.",
+            )
+            .unwrap();
+        assert_eq!(reopen(&project).mode(), Mode::Meeting);
     }
 
     #[test]

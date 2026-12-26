@@ -5,8 +5,9 @@
 //! fila dele cresce.
 
 use crate::{
-    Event, Sink,
+    Event, Mode, Sink,
     conversation::{self, Spoken},
+    media,
     speech::{Block, Engine, Live, RATE, Review},
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -24,7 +25,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, Sender, channel},
+        mpsc::{Receiver, Sender, channel, sync_channel},
     },
     thread,
 };
@@ -41,7 +42,7 @@ pub struct Recording {
 
 impl Recording {
     /// Abre o microfone padrão e grava em `path`.
-    pub fn start(path: PathBuf, engine: Arc<Engine>, sink: Sink) -> Result<Self> {
+    pub fn start(path: PathBuf, mode: Mode, engine: Arc<Engine>, sink: Sink) -> Result<Self> {
         let (stop, stopped) = channel::<()>();
         let (ready_tx, ready) = channel();
         let (audio_tx, audio) = channel();
@@ -58,7 +59,7 @@ impl Recording {
             }
         });
         let rate = ready.recv().context("a captura de áudio não iniciou")??;
-        spawn_pipeline(Some(&path), rate, audio, engine, sink, Arc::default())?;
+        spawn_pipeline(Some(&path), rate, audio, mode, engine, sink, Arc::default())?;
         Ok(Self { _stop: stop })
     }
 
@@ -72,11 +73,19 @@ pub struct Reprocessing {
 
 impl Reprocessing {
     /// Trata os arquivos como uma gravação só, para cada pessoa ter um único número.
-    pub fn start(paths: Vec<PathBuf>, engine: Arc<Engine>, sink: Sink) -> Result<Self> {
+    pub fn start(paths: Vec<PathBuf>, mode: Mode, engine: Arc<Engine>, sink: Sink) -> Result<Self> {
         let cancelled = Arc::<AtomicBool>::default();
         let (audio_tx, audio) = channel();
         let rate = RATE as u32;
-        spawn_pipeline(None, rate, audio, engine, sink.clone(), cancelled.clone())?;
+        spawn_pipeline(
+            None,
+            rate,
+            audio,
+            mode,
+            engine,
+            sink.clone(),
+            cancelled.clone(),
+        )?;
         let stop = cancelled.clone();
         thread::spawn(move || {
             for path in paths {
@@ -90,6 +99,51 @@ impl Reprocessing {
                 // Separa as gravações em parágrafos diferentes.
                 let _ = audio_tx.send(vec![0.0; 3 * RATE as usize]);
             }
+        });
+        Ok(Self { cancelled })
+    }
+
+    /// Transcreve arquivos de fora do app, em ordem, juntando-os em `into`, como se fossem uma
+    /// gravação só. Depois do [`Event::Done`], quem chamou decide se `into` fica.
+    pub fn import(
+        paths: Vec<PathBuf>,
+        into: &Path,
+        mode: Mode,
+        engine: Arc<Engine>,
+        sink: Sink,
+    ) -> Result<Self> {
+        let cancelled = Arc::<AtomicBool>::default();
+        // Limitado: decodificar é bem mais rápido que gravar, e o arquivo pode ter horas.
+        let (audio_tx, audio) = sync_channel(64);
+        let rate = media::RATE;
+        spawn_pipeline(
+            Some(into),
+            rate,
+            audio,
+            mode,
+            engine,
+            sink.clone(),
+            cancelled.clone(),
+        )?;
+        let stop = cancelled.clone();
+        thread::spawn(move || {
+            let mut samples = 0;
+            for (i, path) in paths.iter().enumerate() {
+                if i > 0 {
+                    // Separa os arquivos em parágrafos diferentes.
+                    let _ = audio_tx.send(vec![0.0; 3 * rate as usize]);
+                }
+                let read = media::read(path, |block| {
+                    samples += block.len();
+                    audio_tx.send(block).is_ok() && !stop.load(Ordering::Relaxed)
+                });
+                if let Err(error) = read {
+                    sink(Event::Error(format!("{error:#}")));
+                    stop.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+            sink(Event::Length(samples as f32 / rate as f32));
         });
         Ok(Self { cancelled })
     }
@@ -211,6 +265,7 @@ pub fn spawn_pipeline(
     path: Option<&Path>,
     rate: u32,
     audio: Receiver<Vec<f32>>,
+    mode: Mode,
     engine: Arc<Engine>,
     sink: Sink,
     cancelled: Arc<AtomicBool>,
@@ -299,20 +354,25 @@ pub fn spawn_pipeline(
                 let _ = review_tx.send(block);
             }
         };
-        // A separação por pessoa precisa da gravação inteira.
+        // A separação por pessoa precisa da gravação inteira; um ditado não a guarda.
         let mut whole = Vec::new();
-        match Live::new(&engine, sink.clone()) {
+        let mut keep = |samples: &[f32]| {
+            if mode.separates_people() {
+                whole.extend_from_slice(samples);
+            }
+        };
+        match Live::new(&engine, mode, sink.clone()) {
             Ok(mut live) => {
                 while let Ok(samples) = speech.recv() {
                     if cancelled.load(Ordering::Relaxed) {
                         break;
                     }
-                    whole.extend_from_slice(&samples);
+                    keep(&samples);
                     review(live.push(&samples));
                     while !cancelled.load(Ordering::Relaxed)
                         && let Ok(samples) = speech.try_recv()
                     {
-                        whole.extend_from_slice(&samples);
+                        keep(&samples);
                         review(live.push(&samples));
                     }
                     live.refresh_partial();
@@ -325,7 +385,8 @@ pub fn spawn_pipeline(
         }
         drop(review_tx);
         let spoken = reviewing.join().unwrap_or_default();
-        if !spoken.is_empty()
+        if mode.separates_people()
+            && !spoken.is_empty()
             && !cancelled.load(Ordering::Relaxed)
             && let Some(text) = conversation::write(&spoken, &engine.turns(&whole))
         {

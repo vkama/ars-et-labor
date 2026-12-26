@@ -2,7 +2,10 @@
 
 pub mod audio;
 pub mod conversation;
+pub mod draft;
 pub mod llm;
+pub mod media;
+pub mod mode;
 pub mod models;
 pub mod project;
 pub mod speakers;
@@ -24,14 +27,18 @@ pub enum Event {
     Background { text: String, at: f32 },
     /// A revisão chegou a este ponto do áudio, em segundos.
     Processed(f32),
+    /// Duração, em segundos, do que está sendo importado, assim que conhecida.
+    Length(f32),
     /// Texto da gravação inteira com as falas separadas por pessoa; substitui todos os blocos.
-    /// Só acontece quando mais de uma pessoa falou.
+    /// Só acontece em reuniões, quando mais de uma pessoa falou.
     Conversation(String),
     /// A captura ou a gravação do arquivo falhou.
     Error(String),
     /// Áudio salvo e último trecho transcrito. É sempre o último evento.
     Done { seconds: f32 },
 }
+
+pub use mode::Mode;
 
 pub type Sink = std::sync::Arc<dyn Fn(Event) + Send + Sync>;
 

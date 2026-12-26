@@ -6,7 +6,7 @@
 //!    segundo plano.
 
 use crate::{
-    Event, PARAGRAPH_PAUSE, Sink,
+    Event, Mode, PARAGRAPH_PAUSE, Sink,
     conversation::{Turn, Word, normalized},
     models::ModelPaths,
     speakers::{self, Operators},
@@ -18,8 +18,6 @@ use std::{path::Path, sync::OnceLock};
 pub const RATE: i32 = 16_000;
 const SECOND: usize = RATE as usize;
 const WINDOW: usize = 512;
-/// Áudio novo necessário para refazer a hipótese ao vivo.
-const PARTIAL_EVERY: usize = SECOND / 2;
 /// Áudio mantido em volta da fala, para não cortar sílabas.
 const PADDING: usize = SECOND * 3 / 10;
 /// A partir daqui, o bloco fecha na próxima pausa.
@@ -235,6 +233,7 @@ pub struct Block {
 /// Posições são contadas em amostras desde o início da gravação.
 pub struct Live<'a> {
     engine: &'a Engine,
+    mode: Mode,
     vad: VoiceActivityDetector,
     sink: Sink,
     /// Amostras ainda não entregues ao VAD (menos que uma janela).
@@ -251,11 +250,11 @@ pub struct Live<'a> {
 }
 
 impl<'a> Live<'a> {
-    pub fn new(engine: &'a Engine, sink: Sink) -> Result<Self> {
+    pub fn new(engine: &'a Engine, mode: Mode, sink: Sink) -> Result<Self> {
         let config = VadModelConfig {
             silero_vad: SileroVadModelConfig {
                 model: Some(engine.vad_model.clone()),
-                threshold: 0.5,
+                threshold: mode.speech_threshold(),
                 min_silence_duration: 0.5,
                 min_speech_duration: 0.2,
                 window_size: WINDOW as i32,
@@ -267,6 +266,7 @@ impl<'a> Live<'a> {
         };
         Ok(Self {
             engine,
+            mode,
             vad: VoiceActivityDetector::create(&config, 60.0)
                 .context("não foi possível carregar o detector de voz")?,
             sink,
@@ -332,9 +332,7 @@ impl<'a> Live<'a> {
             self.vad.pop();
             let start = segment.start().max(0) as usize;
             let end = start + segment.n() as usize;
-            let voice = speakers::listen(&self.engine.voices, RATE, segment.samples());
-            // Curto demais para reconhecer a voz: fica com o operador.
-            if voice.is_none_or(|voice| self.operators.accept(voice)) {
+            if !self.mode.filters_background() || self.is_operator(segment.samples()) {
                 self.open = Some((self.open.map_or(start, |(first, _)| first), end));
                 continue;
             }
@@ -353,10 +351,17 @@ impl<'a> Live<'a> {
         closed
     }
 
+    fn is_operator(&mut self, samples: &[f32]) -> bool {
+        // Curto demais para reconhecer a voz: fica com o operador.
+        speakers::listen(&self.engine.voices, RATE, samples)
+            .is_none_or(|voice| self.operators.accept(voice))
+    }
+
     /// Atualiza a hipótese ao vivo. Chame só quando não houver áudio na fila.
     pub fn refresh_partial(&mut self) {
         let speaking = self.vad.detected();
-        if (speaking || self.open.is_some()) && self.now() >= self.last_partial + PARTIAL_EVERY {
+        let every = (self.mode.preview_every().as_secs_f32() * RATE as f32) as usize;
+        if (speaking || self.open.is_some()) && self.now() >= self.last_partial + every {
             // Em silêncio, uma última passada basta para fechar a frase.
             if !speaking
                 && self

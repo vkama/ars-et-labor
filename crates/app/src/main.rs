@@ -6,7 +6,11 @@ mod workspace;
 use gpui_kit::{component::TitleBar, *};
 use workspace::Workspace;
 
-fn main() {
+fn main() -> anyhow::Result<()> {
+    // `ars-et-labor mcp`: as mesmas funções para um cliente MCP, sem janela.
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        return ars_mcp::serve();
+    }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
@@ -33,4 +37,5 @@ fn main() {
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+    Ok(())
 }

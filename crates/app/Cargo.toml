@@ -8,5 +8,6 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 ars-core = { path = "../core" }
+ars-mcp = { path = "../mcp" }
 async-channel = "2"
 gpui-kit = "1.1"

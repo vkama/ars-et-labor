@@ -2,7 +2,7 @@
 
 App de desktop em que todo projeto começa com uma fala. Você grava, o texto aparece ao vivo, e uma LLM lapida o ditado: "pinta de azul... não, melhor, amarelo claro" vira "pinte de amarelo claro".
 
-A transcrição roda inteira no computador. Só o botão **Lapidar** envia algo para fora: o texto da transcrição, para a LLM escolhida.
+A transcrição roda inteira no computador. Só **Lapidar** envia algo para fora: o texto da transcrição, para a LLM escolhida.
 
 ## Princípios
 
@@ -27,19 +27,46 @@ O código é portável, mas até agora só foi compilado e testado no Windows.
 | --- | --- |
 | Ctrl+R | Gravar / parar |
 | Ctrl+L | Lapidar |
+| Ctrl+O | Importar áudios |
 | Ctrl+N | Novo projeto |
 | Ctrl+B | Mostrar / esconder projetos |
+
+## Ditado ou reunião
+
+Escolha acima do microfone. O modo fica salvo em cada projeto e vale para gravar, importar, ↻ e Lapidar.
+
+| | Ditado | Reunião |
+| --- | --- | --- |
+| Para | uma ou mais pessoas falando com o app | pessoas conversando entre si |
+| Voz baixa e desconhecida | vai para "Ao fundo" | é um participante: entra no texto |
+| Detector de voz | mais rigoroso | mais sensível, para ouvir quem está longe |
+| Quem falou | não separa | "Pessoa 1:", "Pessoa 2:", ao parar |
+| Prévia ao vivo | a cada 0,5 s | a cada 2 s, para sobrar processador para a revisão |
+| Lapidar | texto corrido, só com a versão final das ideias | mantém cada fala com quem a disse, inclusive as discordâncias |
+
+Mudar o modo de um projeto não altera o texto que já existe; use ↻ para refazê-lo. Projetos antigos com falas marcadas abrem como reunião, e os outros, como ditado.
+
+O app só grava o microfone. Numa chamada com fones de ouvido, os outros participantes não são ouvidos: use alto-falantes ou importe a gravação da chamada.
+
+## Importar áudios
+
+Pelo botão ao lado do microfone, com Ctrl+O ou soltando os arquivos na janela. Eles entram no projeto aberto ou, sem nenhum aberto, em um novo.
+
+- **Formatos:** MP3, M4A, AAC (LC), ALAC, WAV, OGG, Opus (os áudios do WhatsApp), FLAC, WebM, AIFF e CAF, além do áudio de vídeos MP4, MOV e MKV. AMR e WMA ainda não.
+- **Vários de uma vez:** entram em ordem, como uma gravação só, para cada pessoa ter um único número.
+- **Tudo ou nada:** o projeto só muda no fim. Se um arquivo falhar ou você cancelar, nada é importado.
+- **Cópia:** o projeto guarda o áudio em AAC, como uma gravação, então ↻ também funciona. Os originais não mudam.
 
 ## Onde ficam os arquivos
 
 Cada projeto é uma pasta comum em `Documentos/Ars et Labor`:
 
-- `audio.aac`: gravação original (`audio-2.aac` em diante, se você continuar depois)
+- `audio.aac`: gravação original ou áudio importado (`audio-2.aac` em diante, se você continuar depois)
 - `transcricao.md`: o que foi dito
 - `lapidado.md`: versão da LLM
 - `*.anterior.md`, `*.anterior-2.md`...: versões guardadas sempre que uma etapa é refeita
 - `ao-fundo.md`: conversas próximas e ruídos, separados da transcrição
-- `projeto.json`: título, data e duração
+- `projeto.json`: título, data, duração e modo
 
 `ARS_ET_LABOR_HOME` e `ARS_ET_LABOR_MODELS` trocam as pastas de projetos e de modelos.
 
@@ -47,10 +74,39 @@ Cada projeto é uma pasta comum em `Documentos/Ars et Labor`:
 
 O app usa a sua conta por meio dos CLIs oficiais, já logados: `claude` (Claude) e `codex` (ChatGPT). No Windows, ele também encontra os instalados no WSL. Nenhuma chave ou senha passa pelo app.
 
+## Servidor MCP
+
+O próprio executável do app, chamado com `mcp`, oferece as mesmas funções a qualquer cliente MCP, por stdio e sem abrir janela. O app não precisa estar aberto.
+
+```
+cargo build --release
+claude mcp add --scope user ars-et-labor -- "C:\caminho\ars-et-labor\target\release\ars-et-labor.exe" mcp
+```
+
+No WSL, use o mesmo `.exe` pelo caminho `/mnt/c/...`. Em outros clientes, aponte para o executável, com o argumento `mcp`.
+
+| Ferramenta | No app |
+| --- | --- |
+| `listar_projetos`, `ler_projeto` | lista de projetos, abas de texto e copiar |
+| `escrever_texto` | editar o texto (guarda a versão anterior) |
+| `gravar`, `parar` | botão do microfone; sem `projeto`, começa um novo |
+| `importar_audios` | Importar; recebe caminhos completos, inclusive do WSL, e `parar` cancela |
+| `refazer_transcricao` | botão ↻; `parar` cancela |
+| `lapidar` | Lapidar, com `claude` ou `chatgpt` |
+| `estado` | texto ao vivo, progresso e avisos |
+| `abrir_pasta` | abrir a pasta do projeto |
+
+- **Modo:** `gravar`, `importar_audios` e `refazer_transcricao` aceitam `modo`: `ditado` ou `reuniao`. Sem ele, vale o do projeto.
+- **Tarefas longas:** cada chamada responde em até uns 45 segundos. O que não terminou continua em segundo plano, e `estado` acompanha.
+- **Microfone:** `gravar` abre o microfone de verdade. Deixe essa ferramenta pedindo confirmação no seu cliente. Se o cliente fechar, a gravação para e é salva; se ele matar o processo, o áudio gravado até ali fica na pasta.
+- **Privacidade:** o que uma ferramenta devolve, inclusive a transcrição, vai para a LLM do cliente que a chamou.
+- **Junto com o app:** os dois usam as mesmas pastas, e o app mostra as mudanças quando a janela volta ao foco. Cada um carrega os próprios modelos na memória. Evite gravar ou refazer o mesmo projeto nos dois ao mesmo tempo.
+
 ## Código
 
 - `crates/core`: captura, AAC, transcrição, LLMs e projetos em disco. Não depende da interface.
 - `crates/app`: interface em GPUI, com [GPUI Kit](https://gpui-kit.com).
+- `crates/mcp`: servidor MCP, embutido no app, com o SDK oficial em Rust (`rmcp`).
 
 Uma etapa nova (gráfico, diagrama, vídeo) começa por uma variante em `Stage`, em `crates/core/src/project.rs`.
 
@@ -60,18 +116,25 @@ Para testar a transcrição sem microfone:
 cargo run --release -p ars-core --example transcribe -- fala.wav --live
 ```
 
+Com `--meeting`, usa o modo reunião:
+
+```
+cargo run --release -p ars-core --example transcribe -- conversa.wav --meeting
+```
+
 ## Decisões
 
 - **Fala, em dois passos:** o Parakeet TDT 0.6B v3 mostra o texto ao vivo, e o Cohere Transcribe 2B (03-2026) revisa cada bloco de até uns 30 segundos em segundo plano. Os dois rodam na CPU, via sherpa-onnx, em int8. Em 20 frases do FLEURS pt-BR com ruído (5 dB), o erro por palavra foi de 8,5% no Parakeet e 7,2% no Cohere.
 - **Contexto:** os modelos erram muito mais em trechos curtos, por isso a unidade de transcrição é o bloco, não a frase.
-- **Ruído:** o som não passa por filtro. Nos testes, isolar a voz antes de transcrever (VoxLock) subiu o erro com música de 1,8% para 6,5% no Cohere. Em vez disso, cada trecho é atribuído a alguém: só vai para "Ao fundo" se estiver 10 dB abaixo do volume habitual **e** a voz não parecer com nenhuma já aceita.
-- **Quem falou:** ao parar, a gravação inteira é separada por voz (pyannote segmentation 3.0 e CAM++), e cada frase vai para quem a disse: "Pessoa 1:", "Pessoa 2:". Com uma pessoa só, não há marcação. O Cohere não informa horários, então o texto dele é alinhado ao do Parakeet, que informa. Em conversas montadas com o FLEURS (8 de cada tipo, voz masculina e feminina), uma pessoa nunca virou duas; com duas, a contagem acertou em 7 de 8, e em 5 de 8 com música.
+- **Ruído:** o som não passa por filtro. Nos testes, isolar a voz antes de transcrever (VoxLock) subiu o erro com música de 1,8% para 6,5% no Cohere. Em vez disso, no ditado, cada trecho é atribuído a alguém: só vai para "Ao fundo" se estiver 10 dB abaixo do volume habitual **e** a voz não parecer com nenhuma já aceita.
+- **Quem falou:** numa reunião, ao parar, a gravação inteira é separada por voz (pyannote segmentation 3.0 e CAM++), e cada frase vai para quem a disse: "Pessoa 1:", "Pessoa 2:". Com uma pessoa só, não há marcação. O Cohere não informa horários, então o texto dele é alinhado ao do Parakeet, que informa. Em conversas montadas com o FLEURS (8 de cada tipo, voz masculina e feminina), uma pessoa nunca virou duas; com duas, a contagem acertou em 7 de 8, e em 5 de 8 com música.
 - **Repetições:** o revisor às vezes trava ("não, não, não...") e engole o resto. Quando isso acontece, o bloco é dividido na maior pausa e revisado de novo.
 - **Refazer:** o botão ↻ (Ctrl+Shift+R) transcreve de novo a partir do áudio original, para aproveitar modelos e regras mais novos. O texto só é trocado no fim, e nenhuma versão guardada é sobrescrita. Lapidar também pode ser repetido quando quiser.
 - **Invenções:** o revisor pode criar frases a partir de ruído, então só vale quando concorda com o modelo ao vivo.
 - **Limites conhecidos:** alguém falando perto e alto entra no texto; se o vizinho falar antes de você, a voz dele é aceita; sem uma pausa entre você e o vizinho, as falas ficam no mesmo trecho; vozes parecidas podem ser juntadas; a numeração das pessoas recomeça a cada gravação.
 - **Idioma:** o Cohere exige o idioma de antemão, e hoje ele é fixo em português (`LANGUAGE`, em `speech.rs`).
 - **Embeddings:** não economizam tokens ao conversar com Claude ou ChatGPT, que só recebem texto. Servem para busca: com muitos projetos, dá para enviar só os trechos relevantes. Ficam para quando essa busca existir.
+- **Importação:** o Symphonia lê os formatos, com o `symphonia-opus` para o Opus. Tudo em Rust, sem precisar do ffmpeg.
 - **AAC:** o codificador é o FDK-AAC, da Fraunhofer. Reveja a licença e as patentes antes de distribuir o app comercialmente.
 
 ## Licença
