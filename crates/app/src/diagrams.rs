@@ -7,6 +7,7 @@ mod solid;
 
 use ars_diagram::{
     calc::Verdict,
+    dxf,
     export,
     netlist::State,
     report::{Report, Subject},
@@ -41,6 +42,11 @@ pub struct View {
 enum Page {
     Sheet(usize),
     Solid,
+}
+
+enum Format {
+    Pdf,
+    Dxf,
 }
 
 struct Press {
@@ -148,25 +154,33 @@ impl Diagrams {
         .detach();
     }
 
-    fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn export(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
         let Some(report) = &self.report else { return };
-        // O PDF sai com tudo em repouso, seja qual for a simulação na tela.
-        let pdf = export::pdf(&report.sheets, &report.panel.project.value);
+        // O arquivo sai com tudo em repouso, seja qual for a simulação na tela.
+        let file = match format {
+            Format::Pdf => export::pdf(&report.sheets, &report.panel.project.value),
+            Format::Dxf => Ok(dxf::dxf(&report.sheets).into_bytes()),
+        };
+        let (kind, extension) = match format {
+            Format::Pdf => ("PDF", "pdf"),
+            Format::Dxf => ("DXF", "dxf"),
+        };
         let folder = self.sources.first().and_then(|source| source.parent());
-        let name = format!("{}.pdf", report.panel.name.value.replace(['/', '\\', ':'], "-"));
+        let name = format!("{}.{extension}", report.panel.name.value.replace(['/', '\\', ':'], "-"));
         let target = cx.prompt_for_new_path(folder.unwrap_or(&PathBuf::new()), Some(&name));
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 let Some(path) = target.await?? else {
                     return anyhow::Ok(None);
                 };
-                std::fs::write(&path, pdf?)?;
+                let path = path.with_extension(extension);
+                std::fs::write(&path, file?)?;
                 Ok(Some(path))
             };
             let notice = match result.await {
                 Ok(None) => return,
-                Ok(Some(path)) => format!("PDF salvo em {}", path.display()),
-                Err(error) => format!("Não consegui salvar o PDF: {error:#}"),
+                Ok(Some(path)) => format!("{kind} salvo em {}", path.display()),
+                Err(error) => format!("Não consegui salvar o {kind}: {error:#}"),
             };
             let _ = this.update(cx, |this, cx| {
                 this.notice = Some(notice);
@@ -367,7 +381,8 @@ impl Diagrams {
                     cx.notify();
                 })))
                 .child(Button::new("open").ghost().small().label("Abrir planilha").on_click(cx.listener(|this, _, window, cx| this.choose(window, cx))))
-                .child(Button::new("export").primary().small().label("Salvar PDF").on_click(cx.listener(|this, _, window, cx| this.export(window, cx))))
+                .child(Button::new("dxf").ghost().small().label("Salvar DXF").tooltip("Para abrir no AutoCAD").on_click(cx.listener(|this, _, window, cx| this.export(Format::Dxf, window, cx))))
+                .child(Button::new("export").primary().small().label("Salvar PDF").on_click(cx.listener(|this, _, window, cx| this.export(Format::Pdf, window, cx))))
             })
     }
 
@@ -437,7 +452,7 @@ impl Diagrams {
         let bounds = self.bounds.clone();
         let view = self.view;
         let fitted = self.fitted();
-        let colors = paint::Colors::new(cx.theme());
+        let colors = paint::Colors::paper();
         let measured = self.measure.as_ref().map(Measure::painted);
         let content = match self.page {
             Page::Solid => self.solid.clone().map(|solid| paint::Content::Solid(solid, self.angles)),
@@ -523,6 +538,7 @@ impl Render for Diagrams {
                         d.child(
                             div()
                                 .id("drawing")
+                                .bg(rgb(0xf4f6f5))
                                 .flex_1()
                                 .min_w_0()
                                 .h_full()

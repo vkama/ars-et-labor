@@ -196,3 +196,45 @@ fn many_circuits_continue_on_the_next_sheet() {
     assert_eq!(report.sheets.iter().filter(|s| s.title.contains("unifilar")).count(), 3);
     assert!(report.results.checks.iter().all(|check| check.verdict != Verdict::Fail));
 }
+
+/// Lido por outra biblioteca, o DXF tem os mesmos fios, símbolos e textos das folhas.
+#[test]
+fn the_dxf_says_the_same_as_the_sheets() {
+    use dxf::{Drawing, entities::EntityType};
+    let report = example();
+    let text = ars_diagram::dxf::dxf(&report.sheets);
+    assert!(text.is_ascii());
+    let drawing = Drawing::load(&mut text.as_bytes()).unwrap();
+    let on = |layer: &str| drawing.entities().filter(|e| e.common.layer == layer).count();
+    let items = || report.sheets.iter().flat_map(|sheet| &sheet.items);
+    let wires = items().filter(|i| matches!(i.part, Some(sheet::Part::Net(_)))).count();
+    assert_eq!(on("FIOS"), wires);
+
+    let texts = drawing.entities().filter(|e| matches!(e.specific, EntityType::Text(_))).count();
+    assert_eq!(texts, items().filter(|i| matches!(i.shape, sheet::Shape::Text { .. })).count());
+
+    // Cada fio, na folha certa e com o y para cima.
+    let first = report.sheets[2].items.iter().find_map(|item| match (&item.part, &item.shape) {
+        (Some(sheet::Part::Net(_)), sheet::Shape::Line { points, .. }) => Some(points.clone()),
+        _ => None,
+    });
+    let start = first.unwrap()[0];
+    let expected = (f64::from(start.0) + 2. * 327., 210. - f64::from(start.1));
+    assert!(drawing.entities().any(|e| match &e.specific {
+        EntityType::Polyline(line) => line.vertices().next().is_some_and(|v| {
+            (v.location.x - expected.0).abs() < 0.001 && (v.location.y - expected.1).abs() < 0.001
+        }),
+        _ => false,
+    }));
+    // Todo símbolo inserido tem definição, e nenhuma se repete.
+    let mut names: Vec<_> = drawing.blocks().map(|block| block.name.clone()).collect();
+    for entity in drawing.entities() {
+        if let EntityType::Insert(insert) = &entity.specific {
+            assert!(names.contains(&insert.name), "{}", insert.name);
+        }
+    }
+    let count = names.len();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), count);
+}

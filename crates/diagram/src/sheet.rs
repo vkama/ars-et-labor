@@ -42,6 +42,8 @@ pub enum Part {
 pub enum Shape {
     Line { points: Vec<P>, width: f32, dashed: bool },
     Fill(Vec<P>),
+    /// Em graus, no sentido horário a partir da direita.
+    Arc { center: P, radius: f32, from: f32, to: f32, width: f32 },
     /// `at` é a linha de base.
     Text { at: P, size: f32, align: Align, text: String },
 }
@@ -51,6 +53,8 @@ pub struct Item {
     pub shape: Shape,
     pub tone: Tone,
     pub part: Option<Part>,
+    /// Índice em `Sheet::areas`, se for de um componente.
+    pub area: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +78,7 @@ pub struct Sheet {
     /// Área clicável de cada componente.
     pub areas: Vec<(String, Rect)>,
     dots: Vec<P>,
+    area: Option<usize>,
     part: Option<Part>,
 }
 
@@ -110,12 +115,14 @@ impl Sheet {
     pub fn component(&mut self, tag: &str, area: Rect, draw: impl FnOnce(&mut Self)) {
         self.areas.push((tag.to_owned(), area));
         let outer = self.part.replace(Part::Component(tag.to_owned()));
+        let outside = self.area.replace(self.areas.len() - 1);
         draw(self);
+        self.area = outside;
         self.part = outer;
     }
 
     fn push(&mut self, shape: Shape, tone: Tone) {
-        self.items.push(Item { shape, tone, part: self.part.clone() });
+        self.items.push(Item { shape, tone, part: self.part.clone(), area: self.area });
     }
 
     pub fn line(&mut self, width: f32, points: &[P]) {
@@ -136,7 +143,7 @@ impl Sheet {
 
     /// Arco em graus, no sentido horário a partir da direita.
     pub fn arc(&mut self, width: f32, center: P, radius: f32, from: f32, to: f32) {
-        self.line(width, &arc(center, radius, from, to));
+        self.push(Shape::Arc { center, radius, from, to, width }, Tone::Ink);
     }
 
     pub fn circle(&mut self, width: f32, center: P, radius: f32) {

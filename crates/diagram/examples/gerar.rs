@@ -76,6 +76,7 @@ fn main() -> Result<()> {
     let report = Report::read(&[&source], "27/12/2026")?;
     let pdf = export::pdf(&report.sheets, &report.panel.project.value)?;
     fs::write(folder.join("quadro-ficticio.pdf"), pdf)?;
+    fs::write(folder.join("quadro-ficticio.dxf"), ars_diagram::dxf::dxf(&report.sheets))?;
 
     let mut fonts = usvg::fontdb::Database::new();
     fonts.load_font_data(ars_diagram::sheet::FONT.to_vec());

@@ -4,9 +4,9 @@
 use super::{View, solid::Solid};
 use ars_diagram::{
     netlist::State,
-    sheet::{Align, HEIGHT, P, Part, Shape, Sheet, Tone, WIDTH, text_width},
+    sheet::{Align, HEIGHT, P, Part, Shape, Sheet, Tone, WIDTH, arc, text_width},
 };
-use gpui_kit::{component::Theme, *};
+use gpui_kit::*;
 use std::sync::Arc;
 
 pub struct Colors {
@@ -22,18 +22,18 @@ pub struct Colors {
 }
 
 impl Colors {
-    pub fn new(theme: &Theme) -> Self {
-        let dark = theme.is_dark();
-        let pick = |light: u32, night: u32| -> Hsla { rgb(if dark { night } else { light }).into() };
+    /// Sempre as do papel branco, mesmo com o app no tema escuro.
+    pub fn paper() -> Self {
+        let color = |hex: u32| -> Hsla { rgb(hex).into() };
         Self {
-            paper: theme.popover,
-            ink: theme.foreground,
-            soft: theme.muted_foreground,
-            good: theme.primary,
-            bad: theme.danger,
-            selected: theme.primary,
-            live: pick(0xd9480f, 0xff922b),
-            neutral: pick(0x1c7ed6, 0x74c0fc),
+            paper: color(0xffffff),
+            ink: color(0x111816),
+            soft: color(0x55605c),
+            good: color(0x0c7a69),
+            bad: color(0xb42318),
+            selected: color(0x0c7a69),
+            live: color(0xd9480f),
+            neutral: color(0x1c7ed6),
         }
     }
 
@@ -116,6 +116,13 @@ fn paint_sheet(
                     path = path.dash_array(&[px(1.2 * scale), px(0.8 * scale)]);
                 }
                 trace(&mut path, points, at);
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            }
+            Shape::Arc { center, radius, from, to, width } => {
+                let mut path = PathBuilder::stroke(px((width * scale).max(1.)));
+                trace(&mut path, &arc(*center, *radius, *from, *to), at);
                 if let Ok(path) = path.build() {
                     window.paint_path(path, color);
                 }

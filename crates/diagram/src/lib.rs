@@ -5,6 +5,7 @@
 //! nunca é a fonte de um dado.
 
 pub mod calc;
+pub mod dxf;
 pub mod export;
 pub mod netlist;
 pub mod panel;

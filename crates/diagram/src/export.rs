@@ -1,6 +1,6 @@
-//! PDF vetorial, com texto pesquisável, e SVG.
+//! PDF vetorial, com texto pesquisável, e SVG. O DXF fica em `dxf`.
 
-use crate::sheet::{Align, FONT, HEIGHT, Item, P, Shape, Sheet, Tone, WIDTH, text_width};
+use crate::sheet::{Align, FONT, HEIGHT, Item, P, Shape, Sheet, Tone, WIDTH, arc, text_width};
 use anyhow::{Context as _, Result, anyhow};
 use krilla::{
     Document,
@@ -75,6 +75,13 @@ pub fn pdf(sheets: &[Sheet], title: &str) -> Result<Vec<u8>> {
                         surface.draw_path(&path);
                     }
                 }
+                Shape::Arc { center, radius, from, to, width } => {
+                    surface.set_fill(None);
+                    surface.set_stroke(Some(Stroke { paint: paint.into(), width: *width, ..Stroke::default() }));
+                    if let Some(path) = path(&arc(*center, *radius, *from, *to), to - from >= 360.) {
+                        surface.draw_path(&path);
+                    }
+                }
                 Shape::Fill(points) => {
                     surface.set_stroke(None);
                     surface.set_fill(Some(fill));
@@ -109,6 +116,10 @@ pub fn svg(sheet: &Sheet) -> String {
             Shape::Line { points, width, dashed } => {
                 let dash = if *dashed { " stroke-dasharray=\"1.2 0.8\"" } else { "" };
                 write!(out, "<polyline points=\"{}\" fill=\"none\" stroke=\"{paint}\" stroke-width=\"{width}\"{dash}/>", list(points))
+            }
+            Shape::Arc { center, radius, from, to, width } => {
+                let points = list(&arc(*center, *radius, *from, *to));
+                write!(out, "<polyline points=\"{points}\" fill=\"none\" stroke=\"{paint}\" stroke-width=\"{width}\"/>")
             }
             Shape::Fill(points) => write!(out, "<polygon points=\"{}\" fill=\"{paint}\"/>", list(points)),
             Shape::Text { at, size, align, text } => {
