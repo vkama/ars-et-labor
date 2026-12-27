@@ -4,16 +4,22 @@
 //!    segundo. Usar o bloco inteiro, e não só a última frase, dá contexto e reduz erros.
 //! 2. **Revisão:** o Cohere Transcribe, mais preciso e mais lento, refaz cada bloco fechado em
 //!    segundo plano.
+//!
+//! O Parakeet não aceita um idioma e às vezes muda sozinho para o inglês. Quando isso acontece, o
+//! Cohere, que obedece ao idioma do projeto, assume também a prévia.
 
 use crate::{
-    Event, Mode, PARAGRAPH_PAUSE, Sink,
+    Event, Language, PARAGRAPH_PAUSE, Setup, Sink,
     conversation::{Turn, Word, normalized},
     models::ModelPaths,
     speakers::{self, Operators},
 };
 use anyhow::{Context, Result};
 use sherpa_onnx::*;
-use std::{path::Path, sync::OnceLock};
+use std::{
+    path::Path,
+    sync::{Mutex, OnceLock, PoisonError},
+};
 
 pub const RATE: i32 = 16_000;
 const SECOND: usize = RATE as usize;
@@ -22,12 +28,14 @@ const WINDOW: usize = 512;
 const PADDING: usize = SECOND * 3 / 10;
 /// A partir daqui, o bloco fecha na próxima pausa.
 const BLOCK_TARGET: usize = SECOND * 20;
-/// O Cohere precisa saber o idioma de antemão.
-const LANGUAGE: &str = "pt";
+/// O mesmo, se o modelo ao vivo saiu do idioma: um bloco novo costuma trazê-lo de volta, e o de
+/// revisão, mais lento, só acompanha a fala em trechos curtos.
+const DRIFTED_TARGET: usize = SECOND * 6;
 
 pub struct Engine {
     live: OfflineRecognizer,
-    reviewer: OnceLock<OfflineRecognizer>,
+    /// Um trecho por vez: dois ao mesmo tempo só disputariam o processador.
+    reviewer: OnceLock<Mutex<OfflineRecognizer>>,
     vad_model: String,
     voices: SpeakerEmbeddingExtractor,
     diarizer: OfflineSpeakerDiarization,
@@ -37,8 +45,14 @@ fn threads(max: usize) -> i32 {
     std::thread::available_parallelism().map_or(4, |n| (n.get() / 3).clamp(1, max)) as i32
 }
 
-fn transcribe(recognizer: &OfflineRecognizer, samples: &[f32]) -> String {
-    decode(recognizer, samples)
+/// Transcreve com o modelo de revisão, no idioma pedido.
+fn transcribe(reviewer: &OfflineRecognizer, samples: &[f32], language: Language) -> String {
+    let stream = reviewer.create_stream();
+    stream.set_option("language", language.code());
+    stream.accept_waveform(RATE, samples);
+    reviewer.decode(&stream);
+    stream
+        .get_result()
         .map(|r| r.text.trim().to_owned())
         .unwrap_or_default()
 }
@@ -96,7 +110,8 @@ impl Engine {
         config.model_config.cohere_transcribe = OfflineCohereTranscribeModelConfig {
             encoder: file("encoder.int8.onnx"),
             decoder: file("decoder.int8.onnx"),
-            language: Some(LANGUAGE.into()),
+            // Trocado em cada trecho pelo idioma do projeto.
+            language: Some(Language::default().code().into()),
             use_punct: true,
             use_itn: true,
         };
@@ -104,7 +119,7 @@ impl Engine {
         config.model_config.num_threads = threads(10);
         let reviewer = OfflineRecognizer::create(&config)
             .context("não foi possível carregar o modelo de revisão")?;
-        let _ = self.reviewer.set(reviewer);
+        let _ = self.reviewer.set(Mutex::new(reviewer));
         Ok(())
     }
 
@@ -112,14 +127,37 @@ impl Engine {
         self.reviewer.get().is_some()
     }
 
+    /// Prévia de um trecho. Se o modelo ao vivo sair do idioma, marca `drifted` e passa a vez ao
+    /// de revisão, que continua até `drifted` ser desmarcado. `None` se ele estiver ocupado.
+    fn preview(&self, samples: &[f32], language: Language, drifted: &mut bool) -> Option<String> {
+        let live = || {
+            decode(&self.live, samples)
+                .map(|r| r.text.trim().to_owned())
+                .unwrap_or_default()
+        };
+        let Some(reviewer) = self.reviewer.get() else {
+            return Some(live());
+        };
+        if !*drifted {
+            let text = live();
+            if !language.is_foreign(&text) {
+                return Some(text);
+            }
+            *drifted = true;
+        }
+        let text = transcribe(&*reviewer.try_lock().ok()?, samples, language);
+        (!text.is_empty() && !is_stuck(&text)).then_some(text)
+    }
+
     /// Compara o bloco com uma segunda transcrição, mais precisa.
-    pub fn review(&self, block: &Block) -> Review {
+    pub fn review(&self, block: &Block, language: Language) -> Review {
         let Some(reviewer) = self.reviewer.get() else {
             return Review::Keep;
         };
-        let reviewed = transcribe(reviewer, &block.samples);
+        let reviewer = reviewer.lock().unwrap_or_else(PoisonError::into_inner);
+        let reviewed = transcribe(&reviewer, &block.samples, language);
         if !is_stuck(&reviewed) {
-            return judge(reviewed, &block.text);
+            return judge(reviewed, &block.text, language);
         }
         // Preso numa repetição, ele engole o que vem depois. Trechos menores costumam destravar.
         let Some(middle) = widest_gap(&block.heard) else {
@@ -132,8 +170,8 @@ impl Engine {
         let mut text = String::new();
         for (samples, heard) in [(before, first), (after, second)] {
             let live = heard.iter().map(|w| &*w.text).collect::<Vec<_>>().join(" ");
-            let reviewed = transcribe(reviewer, samples);
-            let part = match judge(reviewed, &live) {
+            let reviewed = transcribe(&reviewer, samples, language);
+            let part = match judge(reviewed, &live, language) {
                 Review::Replace(part) if !is_stuck(&part) => part,
                 _ => live,
             };
@@ -189,7 +227,8 @@ fn widest_gap(heard: &[Word]) -> Option<usize> {
 
 /// O revisor é mais preciso, mas pode inventar frases a partir de ruído. Dois modelos
 /// diferentes raramente inventam a mesma coisa, então ele só vale quando os dois concordam.
-fn judge(reviewed: String, live: &str) -> Review {
+/// A exceção é o modelo ao vivo ter mudado de idioma: aí discordar é o esperado.
+fn judge(reviewed: String, live: &str, language: Language) -> Review {
     let words = |text: &str| -> Vec<String> {
         text.to_lowercase()
             .split(|c: char| !c.is_alphanumeric())
@@ -207,7 +246,9 @@ fn judge(reviewed: String, live: &str) -> Review {
         })
         .count();
     let agreement = shared as f32 / new.len().max(old.len()).max(1) as f32;
-    if agreement >= 0.4 {
+    let similar_length = new.len() * 3 >= old.len() && new.len() <= old.len() * 3;
+    let drifted = language.is_foreign(live) && !language.is_foreign(&reviewed);
+    if agreement >= 0.4 || (drifted && similar_length && !new.is_empty()) {
         Review::Replace(reviewed)
     } else if old.len() <= 2 {
         Review::Doubt
@@ -228,12 +269,14 @@ pub struct Block {
     pub at: f32,
     /// Início de `samples`, em segundos; um pouco antes da fala.
     pub from: f32,
+    /// `text` já veio do modelo de revisão.
+    pub reviewed: bool,
 }
 
 /// Posições são contadas em amostras desde o início da gravação.
 pub struct Live<'a> {
     engine: &'a Engine,
-    mode: Mode,
+    setup: Setup,
     vad: VoiceActivityDetector,
     sink: Sink,
     /// Amostras ainda não entregues ao VAD (menos que uma janela).
@@ -245,16 +288,18 @@ pub struct Live<'a> {
     open: Option<(usize, usize)>,
     last_end: usize,
     last_partial: usize,
+    /// O modelo ao vivo saiu do idioma no bloco aberto.
+    drifted: bool,
     blocks: usize,
     operators: Operators,
 }
 
 impl<'a> Live<'a> {
-    pub fn new(engine: &'a Engine, mode: Mode, sink: Sink) -> Result<Self> {
+    pub fn new(engine: &'a Engine, setup: Setup, sink: Sink) -> Result<Self> {
         let config = VadModelConfig {
             silero_vad: SileroVadModelConfig {
                 model: Some(engine.vad_model.clone()),
-                threshold: mode.speech_threshold(),
+                threshold: setup.mode.speech_threshold(),
                 min_silence_duration: 0.5,
                 min_speech_duration: 0.2,
                 window_size: WINDOW as i32,
@@ -266,7 +311,7 @@ impl<'a> Live<'a> {
         };
         Ok(Self {
             engine,
-            mode,
+            setup,
             vad: VoiceActivityDetector::create(&config, 60.0)
                 .context("não foi possível carregar o detector de voz")?,
             sink,
@@ -276,6 +321,7 @@ impl<'a> Live<'a> {
             open: None,
             last_end: 0,
             last_partial: 0,
+            drifted: false,
             blocks: 0,
             operators: Operators::default(),
         })
@@ -309,7 +355,12 @@ impl<'a> Live<'a> {
     fn close_if_paused(&mut self) -> Option<Block> {
         match self.open {
             Some((start, end)) => {
-                let long = end - start >= BLOCK_TARGET;
+                let target = if self.drifted {
+                    DRIFTED_TARGET
+                } else {
+                    BLOCK_TARGET
+                };
+                let long = end - start >= target;
                 let paused = self.now() - end >= (PARAGRAPH_PAUSE * RATE as f32) as usize;
                 if long || paused {
                     self.close(self.now())
@@ -332,13 +383,16 @@ impl<'a> Live<'a> {
             self.vad.pop();
             let start = segment.start().max(0) as usize;
             let end = start + segment.n() as usize;
-            if !self.mode.filters_background() || self.is_operator(segment.samples()) {
+            if !self.setup.mode.filters_background() || self.is_operator(segment.samples()) {
                 self.open = Some((self.open.map_or(start, |(first, _)| first), end));
                 continue;
             }
             // Fecha antes, para a fala de fundo não entrar no áudio do bloco.
             closed.extend(self.close(start));
-            let text = transcribe(&self.engine.live, segment.samples());
+            let text = self
+                .engine
+                .preview(segment.samples(), self.setup.language, &mut false)
+                .unwrap_or_default();
             if !text.is_empty() {
                 (self.sink)(Event::Background {
                     text,
@@ -360,7 +414,7 @@ impl<'a> Live<'a> {
     /// Atualiza a hipótese ao vivo. Chame só quando não houver áudio na fila.
     pub fn refresh_partial(&mut self) {
         let speaking = self.vad.detected();
-        let every = (self.mode.preview_every().as_secs_f32() * RATE as f32) as usize;
+        let every = (self.setup.mode.preview_every().as_secs_f32() * RATE as f32) as usize;
         if (speaking || self.open.is_some()) && self.now() >= self.last_partial + every {
             // Em silêncio, uma última passada basta para fechar a frase.
             if !speaking
@@ -371,8 +425,14 @@ impl<'a> Live<'a> {
                 return;
             }
             self.last_partial = self.now();
-            let text = transcribe(&self.engine.live, &self.audio);
-            (self.sink)(Event::Partial(text));
+            let language = self.setup.language;
+            let text = self
+                .engine
+                .preview(&self.audio, language, &mut self.drifted);
+            // Sem texto no idioma certo, a prévia anterior continua na tela.
+            if let Some(text) = text {
+                (self.sink)(Event::Partial(text));
+            }
         }
     }
 
@@ -391,6 +451,7 @@ impl<'a> Live<'a> {
     /// Fecha o bloco aberto sem usar áudio a partir de `limit`.
     fn close(&mut self, limit: usize) -> Option<Block> {
         let (start, end) = self.open.take()?;
+        self.drifted = false;
         let from = start.saturating_sub(PADDING).max(self.audio_start);
         let to = (end + PADDING).min(limit).min(self.now()).max(from);
         let samples = self.audio[from - self.audio_start..to - self.audio_start].to_vec();
@@ -407,11 +468,7 @@ impl<'a> Live<'a> {
         self.last_end = end;
         let index = self.blocks;
         self.blocks += 1;
-        (self.sink)(Event::Final {
-            text: text.clone(),
-            pause,
-        });
-        Some(Block {
+        let mut block = Block {
             index,
             samples,
             text,
@@ -419,7 +476,21 @@ impl<'a> Live<'a> {
             pause,
             at: seconds(start),
             from: seconds(from),
-        })
+            reviewed: false,
+        };
+        // Revisa já, para o texto no idioma errado nem aparecer.
+        let language = self.setup.language;
+        if language.is_foreign(&block.text)
+            && let Review::Replace(text) = self.engine.review(&block, language)
+        {
+            block.text = text;
+            block.reviewed = true;
+        }
+        (self.sink)(Event::Final {
+            text: block.text.clone(),
+            pause,
+        });
+        Some(block)
     }
 
     fn discard_until(&mut self, position: usize) {
@@ -433,7 +504,7 @@ impl<'a> Live<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Review, Word, is_stuck, judge, widest_gap};
+    use super::{Language, Review, Word, is_stuck, judge, widest_gap};
 
     #[test]
     fn detects_a_stuck_reviewer() {
@@ -465,7 +536,7 @@ mod tests {
 
     #[test]
     fn reviewer_needs_agreement() {
-        let judge = |new: &str, live: &str| judge(new.to_owned(), live);
+        let judge = |new: &str, live: &str| judge(new.to_owned(), live, Language::Portuguese);
         let live = "Um dias em Salvador. E depois a gente vai para o Recife. Tá bom.";
         let better = "Beleza. Três dias em Salvador. E depois a gente vai pra Recife. Tá bom.";
         assert_eq!(judge(better, live), Review::Replace(better.into()));
@@ -475,5 +546,16 @@ mod tests {
         assert_eq!(judge("Sim.", "sim"), Review::Replace("Sim.".into()));
         assert_eq!(judge("Oi, tudo bom?", "Oh"), Review::Doubt);
         assert_eq!(judge("", "Oh"), Review::Doubt);
+
+        // O modelo ao vivo passou a falar inglês: vale a revisão, se ela estiver no idioma.
+        let live = "The policier military has an emprego for a day today.";
+        let right = "O policial militar, ele tem um emprego para a vida toda.";
+        assert_eq!(judge(right, live), Review::Replace(right.into()));
+        assert_eq!(judge("", live), Review::Keep);
+        assert_eq!(judge("Tchau.", live), Review::Keep);
+        assert_eq!(
+            judge("He will be there with all of them.", live),
+            Review::Keep
+        );
     }
 }

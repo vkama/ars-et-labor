@@ -1,7 +1,7 @@
 use crate::theme;
 use anyhow::Context as _;
 use ars_core::{
-    Event, Mode,
+    Event, Language, Mode, Setup,
     audio::{Recording, Reprocessing},
     draft::{Draft, append_background},
     llm::{self, Provider},
@@ -15,6 +15,7 @@ use gpui_kit::{
         TitleBar,
         button::{Button, ButtonVariants as _},
         input::{InputEvent, Textarea, TextareaState},
+        menu::{DropdownMenu as _, PopupMenuItem},
     },
     prelude::FluentBuilder as _,
     *,
@@ -98,8 +99,8 @@ pub struct Workspace {
     projects: Vec<Project>,
     current: Option<Project>,
     stage: Stage,
-    /// Modo do próximo projeto; um projeto aberto tem o seu.
-    new_mode: Mode,
+    /// Modo e idioma do próximo projeto; um projeto aberto tem os seus.
+    new_setup: Setup,
     editor: Entity<TextareaState>,
     unsaved: bool,
     /// O que o app leu ou salvou por último no arquivo aberto.
@@ -155,7 +156,7 @@ impl Workspace {
             root,
             current: None,
             stage: Stage::Transcript,
-            new_mode: Mode::default(),
+            new_setup: Setup::default(),
             editor,
             unsaved: false,
             on_disk: String::new(),
@@ -392,26 +393,26 @@ impl Workspace {
         cx.notify();
     }
 
-    fn mode(&self) -> Mode {
-        self.current.as_ref().map_or(self.new_mode, Project::mode)
+    fn setup(&self) -> Setup {
+        self.current.as_ref().map_or(self.new_setup, Project::setup)
     }
 
-    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        if self.is_live() || mode == self.mode() {
+    /// `label` é o que acabou de ser escolhido.
+    fn set_setup(&mut self, setup: Setup, label: &str, cx: &mut Context<Self>) {
+        if self.is_live() || setup == self.setup() {
             return;
         }
         self.notice = None;
         match self.current.clone() {
             Some(project) => {
-                self.update_project(project.dir(), cx, |p| p.set_mode(mode));
+                self.update_project(project.dir(), cx, |p| p.set_setup(setup));
                 if self.notice.is_none() && !project.audios().is_empty() {
                     self.notice = Some(format!(
-                        "{}: vale para o que vier agora. Para refazer o que já foi gravado, use ↻.",
-                        mode.label()
+                        "{label}: vale para o que vier agora. Para refazer o que já foi gravado, use ↻."
                     ));
                 }
             }
-            None => self.new_mode = mode,
+            None => self.new_setup = setup,
         }
         cx.notify();
     }
@@ -454,13 +455,14 @@ impl Workspace {
         self.flush(cx);
         let project = match &self.current {
             Some(project) => project.clone(),
-            None => Project::create(&self.root, self.new_mode)?,
+            None => Project::create(&self.root, self.new_setup)?,
         };
         let text = project.read(Stage::Transcript)?;
 
         let (tx, rx) = async_channel::unbounded();
         let sink = Arc::new(move |event| drop(tx.try_send(event)));
-        let recording = match Recording::start(project.next_audio(), project.mode(), engine, sink) {
+        let recording = match Recording::start(project.next_audio(), project.setup(), engine, sink)
+        {
             Ok(recording) => recording,
             Err(error) => {
                 project.remove_if_empty();
@@ -526,7 +528,7 @@ impl Workspace {
         self.flush(cx);
         let (tx, rx) = async_channel::unbounded();
         let sink = Arc::new(move |event| drop(tx.try_send(event)));
-        let started = Reprocessing::start(project.audios(), project.mode(), engine, sink);
+        let started = Reprocessing::start(project.audios(), project.setup(), engine, sink);
         let Some(job) = self.report(started, cx) else {
             return;
         };
@@ -593,13 +595,13 @@ impl Workspace {
         self.flush(cx);
         let project = match &self.current {
             Some(project) => project.clone(),
-            None => Project::create(&self.root, self.new_mode)?,
+            None => Project::create(&self.root, self.new_setup)?,
         };
         let text = project.read(Stage::Transcript)?;
         let file = project.import_file();
         let (tx, rx) = async_channel::unbounded();
         let sink = Arc::new(move |event| drop(tx.try_send(event)));
-        let job = match Reprocessing::import(paths, &file, project.mode(), engine, sink) {
+        let job = match Reprocessing::import(paths, &file, project.setup(), engine, sink) {
             Ok(job) => job,
             Err(error) => {
                 project.discard_import(&file);
@@ -1022,7 +1024,7 @@ impl Workspace {
                 Phase::Unavailable => {
                     "O modelo de fala não carregou. Clique no microfone para tentar de novo."
                 }
-                _ => match self.new_mode {
+                _ => match self.new_setup.mode {
                     Mode::Dictation => {
                         "Grave e pense alto, ou solte arquivos de áudio aqui. A gente arruma depois."
                     }
@@ -1159,7 +1161,7 @@ impl Workspace {
 
     fn render_modes(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let live = self.is_live();
-        let current = self.mode();
+        let setup = self.setup();
         div()
             .flex()
             .items_center()
@@ -1173,10 +1175,51 @@ impl Workspace {
                         Mode::Dictation => "Você fala com o app; conversas ao longe ficam de fora",
                         Mode::Meeting => "Várias pessoas conversando, separadas no fim",
                     })
-                    .selected(mode == current)
+                    .selected(mode == setup.mode)
                     .disabled(live)
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let setup = Setup {
+                            mode,
+                            ..this.setup()
+                        };
+                        this.set_setup(setup, mode.label(), cx)
+                    }))
             }))
+            .child(self.render_language(cx))
+    }
+
+    fn render_language(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.setup().language;
+        let button = Button::new("language")
+            .ghost()
+            .small()
+            .label(current.label())
+            .tooltip("Idioma predominante da fala");
+        if self.is_live() {
+            return button.disabled(true).into_any_element();
+        }
+        let workspace = cx.entity().downgrade();
+        button
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                Language::ALL.into_iter().fold(menu, |menu, language| {
+                    let workspace = workspace.clone();
+                    menu.item(
+                        PopupMenuItem::new(language.label())
+                            .checked(language == current)
+                            .on_click(move |_, _, cx| {
+                                let _ = workspace.update(cx, |this, cx| {
+                                    let setup = Setup {
+                                        language,
+                                        ..this.setup()
+                                    };
+                                    this.set_setup(setup, language.label(), cx)
+                                });
+                            }),
+                    )
+                })
+            })
+            .into_any_element()
     }
 
     fn render_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {

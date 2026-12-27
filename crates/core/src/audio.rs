@@ -5,7 +5,7 @@
 //! fila dele cresce.
 
 use crate::{
-    Event, Mode, Sink,
+    Event, Setup, Sink,
     conversation::{self, Spoken},
     media,
     speech::{Block, Engine, Live, RATE, Review},
@@ -52,7 +52,7 @@ const REOPEN_LIMIT: Duration = Duration::from_secs(5);
 
 impl Recording {
     /// Abre o microfone padrão e grava em `path`. Se o padrão mudar, continua no novo.
-    pub fn start(path: PathBuf, mode: Mode, engine: Arc<Engine>, sink: Sink) -> Result<Self> {
+    pub fn start(path: PathBuf, setup: Setup, engine: Arc<Engine>, sink: Sink) -> Result<Self> {
         let (signals, received) = channel();
         let (ready_tx, ready) = channel();
         let (audio_tx, audio) = channel();
@@ -85,7 +85,15 @@ impl Recording {
         });
         let rate = ready.recv().context("a captura de áudio não iniciou")??;
         let recording = Self { signals };
-        spawn_pipeline(Some(&path), rate, audio, mode, engine, sink, Arc::default())?;
+        spawn_pipeline(
+            Some(&path),
+            rate,
+            audio,
+            setup,
+            engine,
+            sink,
+            Arc::default(),
+        )?;
         Ok(recording)
     }
 
@@ -138,7 +146,12 @@ pub struct Reprocessing {
 
 impl Reprocessing {
     /// Trata os arquivos como uma gravação só, para cada pessoa ter um único número.
-    pub fn start(paths: Vec<PathBuf>, mode: Mode, engine: Arc<Engine>, sink: Sink) -> Result<Self> {
+    pub fn start(
+        paths: Vec<PathBuf>,
+        setup: Setup,
+        engine: Arc<Engine>,
+        sink: Sink,
+    ) -> Result<Self> {
         let cancelled = Arc::<AtomicBool>::default();
         let (audio_tx, audio) = channel();
         let rate = RATE as u32;
@@ -146,7 +159,7 @@ impl Reprocessing {
             None,
             rate,
             audio,
-            mode,
+            setup,
             engine,
             sink.clone(),
             cancelled.clone(),
@@ -173,7 +186,7 @@ impl Reprocessing {
     pub fn import(
         paths: Vec<PathBuf>,
         into: &Path,
-        mode: Mode,
+        setup: Setup,
         engine: Arc<Engine>,
         sink: Sink,
     ) -> Result<Self> {
@@ -185,7 +198,7 @@ impl Reprocessing {
             Some(into),
             rate,
             audio,
-            mode,
+            setup,
             engine,
             sink.clone(),
             cancelled.clone(),
@@ -342,7 +355,7 @@ pub fn spawn_pipeline(
     path: Option<&Path>,
     rate: u32,
     audio: Receiver<Vec<f32>>,
-    mode: Mode,
+    setup: Setup,
     engine: Arc<Engine>,
     sink: Sink,
     cancelled: Arc<AtomicBool>,
@@ -401,7 +414,11 @@ pub fn spawn_pipeline(
                         pause: block.pause,
                     })
                 };
-                let text = match engine.review(&block) {
+                if block.reviewed {
+                    keep(&block.text);
+                    continue;
+                }
+                let text = match engine.review(&block, setup.language) {
                     Review::Keep => {
                         keep(&block.text);
                         continue;
@@ -434,11 +451,11 @@ pub fn spawn_pipeline(
         // A separação por pessoa precisa da gravação inteira; um ditado não a guarda.
         let mut whole = Vec::new();
         let mut keep = |samples: &[f32]| {
-            if mode.separates_people() {
+            if setup.mode.separates_people() {
                 whole.extend_from_slice(samples);
             }
         };
-        match Live::new(&engine, mode, sink.clone()) {
+        match Live::new(&engine, setup, sink.clone()) {
             Ok(mut live) => {
                 while let Ok(samples) = speech.recv() {
                     if cancelled.load(Ordering::Relaxed) {
@@ -462,7 +479,7 @@ pub fn spawn_pipeline(
         }
         drop(review_tx);
         let spoken = reviewing.join().unwrap_or_default();
-        if mode.separates_people()
+        if setup.mode.separates_people()
             && !spoken.is_empty()
             && !cancelled.load(Ordering::Relaxed)
             && let Some(text) = conversation::write(&spoken, &engine.turns(&whole))

@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod conversation;
 pub mod draft;
+pub mod language;
 pub mod llm;
 pub mod media;
 pub mod mode;
@@ -38,7 +39,24 @@ pub enum Event {
     Done { seconds: f32 },
 }
 
+pub use language::Language;
 pub use mode::Mode;
+
+/// O que muda na forma de ouvir, escolhido em cada projeto.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Setup {
+    pub mode: Mode,
+    pub language: Language,
+}
+
+impl From<Mode> for Setup {
+    fn from(mode: Mode) -> Self {
+        Self {
+            mode,
+            ..Self::default()
+        }
+    }
+}
 
 pub type Sink = std::sync::Arc<dyn Fn(Event) + Send + Sync>;
 

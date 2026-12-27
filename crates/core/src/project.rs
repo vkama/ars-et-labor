@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! Documentos/Ars et Labor/2026-12-25 14h12m07/
-//!   projeto.json      título, data, duração e modo
+//!   projeto.json      título, data, duração, modo e idioma
 //!   audio.aac         gravação original (audio-2.aac, ... se continuar depois)
 //!   transcricao.md    o que foi dito
 //!   lapidado.md       versão corrigida pela LLM
@@ -10,7 +10,7 @@
 //!   ao-fundo.md       conversas próximas, separadas da transcrição
 //! ```
 
-use crate::Mode;
+use crate::{Language, Mode, Setup};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -56,6 +56,8 @@ struct Meta {
     /// Ausente em projetos de antes de os modos existirem.
     #[serde(default)]
     mode: Option<Mode>,
+    #[serde(default)]
+    language: Language,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,7 +94,8 @@ pub fn find(root: &Path, id: &str) -> Option<Project> {
 }
 
 impl Project {
-    pub fn create(root: &Path, mode: Mode) -> Result<Self> {
+    pub fn create(root: &Path, setup: impl Into<Setup>) -> Result<Self> {
+        let setup = setup.into();
         let created = chrono::Local::now();
         let name = created.format("%Y-%m-%d %Hh%Mm%S").to_string();
         fs::create_dir_all(root)?;
@@ -111,7 +114,8 @@ impl Project {
                 title: String::new(),
                 created,
                 seconds: 0.0,
-                mode: Some(mode),
+                mode: Some(setup.mode),
+                language: setup.language,
             },
         };
         project.save_meta()?;
@@ -177,9 +181,17 @@ impl Project {
         self.meta.mode.unwrap_or_default()
     }
 
-    pub fn set_mode(&mut self, mode: Mode) -> Result<()> {
+    pub fn setup(&self) -> Setup {
+        Setup {
+            mode: self.mode(),
+            language: self.meta.language,
+        }
+    }
+
+    pub fn set_setup(&mut self, setup: Setup) -> Result<()> {
         self.reload_meta();
-        self.meta.mode = Some(mode);
+        self.meta.mode = Some(setup.mode);
+        self.meta.language = setup.language;
         self.save_meta()
     }
 
@@ -419,7 +431,12 @@ mod tests {
         let reopen = |p: &Project| find(root.path(), &p.id()).unwrap();
         let mut project = Project::create(root.path(), Mode::Meeting).unwrap();
         assert_eq!(reopen(&project).mode(), Mode::Meeting);
-        project.set_mode(Mode::Dictation).unwrap();
+        let setup = Setup {
+            mode: Mode::Dictation,
+            language: Language::Spanish,
+        };
+        project.set_setup(setup).unwrap();
+        assert_eq!(list(root.path())[0].setup(), setup);
         assert_eq!(reopen(&project).mode(), Mode::Dictation);
 
         let old = r#"{"title":"","created":"2026-12-25T14:12:07-03:00","seconds":3.0}"#;

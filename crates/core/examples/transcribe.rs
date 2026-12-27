@@ -4,7 +4,7 @@
 //!
 //! `cargo run -p ars-core --release --example transcribe -- fala.wav [--meeting] [--live] [--polish] [--no-review]`
 
-use ars_core::{Event, Mode, append, audio, llm, models, speech::Engine};
+use ars_core::{Event, Mode, Setup, append, audio, llm, models, speech::Engine};
 use std::{
     sync::{Arc, mpsc},
     thread,
@@ -18,6 +18,7 @@ fn main() -> anyhow::Result<()> {
     } else {
         Mode::Dictation
     };
+    let setup = Setup::from(mode);
     let live = args.iter().any(|a| a == "--live");
 
     let started = Instant::now();
@@ -44,7 +45,7 @@ fn main() -> anyhow::Result<()> {
             Some(&out),
             rate,
             audio_rx,
-            mode,
+            setup,
             engine,
             sink,
             Arc::default(),
@@ -59,7 +60,7 @@ fn main() -> anyhow::Result<()> {
         });
     } else {
         let paths = files.into_iter().map(Into::into).collect();
-        audio::Reprocessing::start(paths, mode, engine, sink)?;
+        audio::Reprocessing::start(paths, setup, engine, sink)?;
     }
 
     let mut blocks: Vec<(String, f32)> = Vec::new();

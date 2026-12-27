@@ -6,7 +6,7 @@ mod session;
 
 use anyhow::{Result, anyhow};
 use ars_core::{
-    Mode,
+    Language, Mode,
     llm::Provider,
     project::{self, Stage},
 };
@@ -19,7 +19,7 @@ use rmcp::{
     tool, tool_handler, tool_router,
 };
 use serde::Deserialize;
-use session::Session;
+use session::{Asked, Session};
 use std::{sync::Arc, time::Duration};
 
 const INSTRUCTIONS: &str = "\
@@ -76,6 +76,30 @@ impl From<Modo> for Mode {
     }
 }
 
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum Idioma {
+    Pt,
+    En,
+    Es,
+    Fr,
+    De,
+    It,
+}
+
+impl From<Idioma> for Language {
+    fn from(idioma: Idioma) -> Self {
+        match idioma {
+            Idioma::Pt => Language::Portuguese,
+            Idioma::En => Language::English,
+            Idioma::Es => Language::Spanish,
+            Idioma::Fr => Language::French,
+            Idioma::De => Language::German,
+            Idioma::It => Language::Italian,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 enum Llm {
@@ -106,6 +130,8 @@ struct Refazer {
     /// `ditado` para uma pessoa falando com o app; `reuniao` para conversa entre várias pessoas.
     /// Sem isso, vale o modo do projeto; num projeto novo, `ditado`.
     modo: Option<Modo>,
+    /// Idioma predominante da fala. Sem isso, vale o do projeto; num projeto novo, `pt`.
+    idioma: Option<Idioma>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -132,6 +158,8 @@ struct Gravar {
     /// `ditado` para uma pessoa falando com o app; `reuniao` para conversa entre várias pessoas.
     /// Sem isso, vale o modo do projeto; num projeto novo, `ditado`.
     modo: Option<Modo>,
+    /// Idioma predominante da fala. Sem isso, vale o do projeto; num projeto novo, `pt`.
+    idioma: Option<Idioma>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -143,6 +171,8 @@ struct Importar {
     /// `ditado` para uma pessoa falando com o app; `reuniao` para conversa entre várias pessoas.
     /// Sem isso, vale o modo do projeto; num projeto novo, `ditado`.
     modo: Option<Modo>,
+    /// Idioma predominante da fala. Sem isso, vale o do projeto; num projeto novo, `pt`.
+    idioma: Option<Idioma>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -159,6 +189,13 @@ struct Estado {
     /// Espera até este tempo (máximo 45) pelo fim do que estiver em andamento.
     #[serde(default)]
     esperar_segundos: u64,
+}
+
+fn asked(modo: Option<Modo>, idioma: Option<Idioma>) -> Asked {
+    Asked {
+        mode: modo.map(Mode::from),
+        language: idioma.map(Language::from),
+    }
 }
 
 struct Server(Arc<Session>);
@@ -230,12 +267,16 @@ impl Server {
     ))]
     async fn gravar(
         &self,
-        Parameters(Gravar { projeto, modo }): Parameters<Gravar>,
+        Parameters(Gravar {
+            projeto,
+            modo,
+            idioma,
+        }): Parameters<Gravar>,
         context: RequestContext<RoleServer>,
     ) -> Result<String, String> {
         // Se a pessoa desistir enquanto o modelo carrega, o microfone não pode abrir.
         self.run(move |s| {
-            s.record(projeto.as_deref(), modo.map(Mode::from), WAIT, || {
+            s.record(projeto.as_deref(), asked(modo, idioma), WAIT, || {
                 context.ct.is_cancelled()
             })
         })
@@ -258,6 +299,7 @@ impl Server {
             arquivos,
             projeto,
             modo,
+            idioma,
         }): Parameters<Importar>,
         context: RequestContext<RoleServer>,
     ) -> Result<String, String> {
@@ -265,7 +307,7 @@ impl Server {
             s.import(
                 projeto.as_deref(),
                 &arquivos,
-                modo.map(Mode::from),
+                asked(modo, idioma),
                 WAIT,
                 || context.ct.is_cancelled(),
             )
@@ -295,9 +337,13 @@ impl Server {
     ))]
     async fn refazer_transcricao(
         &self,
-        Parameters(Refazer { projeto, modo }): Parameters<Refazer>,
+        Parameters(Refazer {
+            projeto,
+            modo,
+            idioma,
+        }): Parameters<Refazer>,
     ) -> Result<String, String> {
-        self.run(move |s| s.reprocess(&projeto, modo.map(Mode::from), WAIT))
+        self.run(move |s| s.reprocess(&projeto, asked(modo, idioma), WAIT))
             .await
     }
 

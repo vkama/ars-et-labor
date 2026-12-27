@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use ars_core::{
-    Event, Mode, Sink,
+    Event, Language, Mode, Setup, Sink,
     audio::{Recording, Reprocessing},
     draft::{Draft, append_background},
     llm::{self, Provider},
@@ -71,7 +71,7 @@ impl Model {
 
 struct Speech {
     project: Project,
-    mode: Mode,
+    setup: Setup,
     job: Job,
     draft: Draft,
     partial: String,
@@ -172,11 +172,12 @@ impl Session {
                 stages.join(", ")
             };
             format!(
-                "- id \"{}\": {} ({}) [modo: {}; {stages}; gravações: {}]",
+                "- id \"{}\": {} ({}) [modo: {}; idioma: {}; {stages}; gravações: {}]",
                 p.id(),
                 p.title(),
                 p.subtitle(),
                 p.mode().label(),
+                p.setup().language.label(),
                 p.audios().len()
             )
         });
@@ -303,7 +304,7 @@ impl Session {
     pub fn record(
         self: &Arc<Self>,
         id: Option<&str>,
-        mode: Option<Mode>,
+        asked: Asked,
         limit: Duration,
         cancelled: impl Fn() -> bool,
     ) -> Result<String> {
@@ -322,11 +323,11 @@ impl Session {
             bail!("cancelado; o microfone não foi aberto");
         }
         state.ensure_idle()?;
-        let mode = chosen(mode, existing.as_ref());
-        let project = existing.map_or_else(|| Project::create(&self.root, mode), Ok)?;
+        let setup = asked.over(existing.as_ref());
+        let project = existing.map_or_else(|| Project::create(&self.root, setup), Ok)?;
         let base = project.read(Stage::Transcript)?;
         let (sink, events) = events();
-        let recording = match Recording::start(project.next_audio(), mode, engine, sink) {
+        let recording = match Recording::start(project.next_audio(), setup, engine, sink) {
             Ok(recording) => recording,
             Err(error) => {
                 project.remove_if_empty();
@@ -334,24 +335,20 @@ impl Session {
             }
         };
         let answer = format!(
-            "Gravando no projeto \"{}\", modo {}. Use `parar` quando terminar.",
+            "Gravando no projeto \"{}\", modo {}, idioma {}. Use `parar` quando terminar.",
             project.id(),
-            mode.label()
+            setup.mode.label(),
+            setup.language.label()
         );
         let job = Job::Recording {
             recording,
             started: Instant::now(),
         };
-        self.follow(&mut state, project, mode, job, base, events);
+        self.follow(&mut state, project, setup, job, base, events);
         Ok(answer)
     }
 
-    pub fn reprocess(
-        self: &Arc<Self>,
-        id: &str,
-        mode: Option<Mode>,
-        limit: Duration,
-    ) -> Result<String> {
+    pub fn reprocess(self: &Arc<Self>, id: &str, asked: Asked, limit: Duration) -> Result<String> {
         let deadline = Instant::now() + limit;
         let project = self.project(id)?;
         let audios = project.audios();
@@ -377,17 +374,17 @@ impl Session {
         if state.polishing.is_some() {
             bail!("há uma lapidação em andamento; espere ela terminar");
         }
-        let mode = chosen(mode, Some(&project));
+        let setup = asked.over(Some(&project));
         let (sink, events) = events();
         let job = Job::Redo {
-            job: Reprocessing::start(audios, mode, engine, sink)?,
+            job: Reprocessing::start(audios, setup, engine, sink)?,
             import: None,
             length: Some(project.seconds()),
             background: String::new(),
             done: 0.0,
             cancelled: false,
         };
-        self.follow(&mut state, project, mode, job, String::new(), events);
+        self.follow(&mut state, project, setup, job, String::new(), events);
         drop(state);
         self.speech_outcome(deadline.saturating_duration_since(Instant::now()))
     }
@@ -397,7 +394,7 @@ impl Session {
         self: &Arc<Self>,
         id: Option<&str>,
         files: &[String],
-        mode: Option<Mode>,
+        asked: Asked,
         limit: Duration,
         cancelled: impl Fn() -> bool,
     ) -> Result<String> {
@@ -428,12 +425,12 @@ impl Session {
             bail!("cancelado; nada foi importado");
         }
         state.ensure_idle()?;
-        let mode = chosen(mode, existing.as_ref());
-        let project = existing.map_or_else(|| Project::create(&self.root, mode), Ok)?;
+        let setup = asked.over(existing.as_ref());
+        let project = existing.map_or_else(|| Project::create(&self.root, setup), Ok)?;
         let base = project.read(Stage::Transcript)?;
         let file = project.import_file();
         let (sink, events) = events();
-        let job = match Reprocessing::import(files, &file, mode, engine, sink) {
+        let job = match Reprocessing::import(files, &file, setup, engine, sink) {
             Ok(job) => job,
             Err(error) => {
                 project.discard_import(&file);
@@ -448,7 +445,7 @@ impl Session {
             done: 0.0,
             cancelled: false,
         };
-        self.follow(&mut state, project, mode, job, base, events);
+        self.follow(&mut state, project, setup, job, base, events);
         drop(state);
         self.speech_outcome(deadline.saturating_duration_since(Instant::now()))
     }
@@ -489,7 +486,7 @@ impl Session {
         self: &Arc<Self>,
         state: &mut State,
         project: Project,
-        mode: Mode,
+        setup: Setup,
         job: Job,
         base: String,
         events: Receiver<Event>,
@@ -497,7 +494,7 @@ impl Session {
         state.last_speech = None;
         state.speech = Some(Speech {
             project,
-            mode,
+            setup,
             job,
             draft: Draft::new(base),
             partial: String::new(),
@@ -633,9 +630,21 @@ impl Session {
     }
 }
 
-/// O modo pedido ou, sem pedido, o do projeto.
-fn chosen(mode: Option<Mode>, project: Option<&Project>) -> Mode {
-    mode.or(project.map(Project::mode)).unwrap_or_default()
+/// O que foi pedido numa chamada; o resto vem do projeto.
+#[derive(Clone, Copy, Default)]
+pub struct Asked {
+    pub mode: Option<Mode>,
+    pub language: Option<Language>,
+}
+
+impl Asked {
+    fn over(self, project: Option<&Project>) -> Setup {
+        let base = project.map(Project::setup).unwrap_or_default();
+        Setup {
+            mode: self.mode.unwrap_or(base.mode),
+            language: self.language.unwrap_or(base.language),
+        }
+    }
 }
 
 /// Caminho absoluto como este sistema entende. No Windows, aceita também os do WSL, onde o
@@ -760,7 +769,7 @@ impl Speech {
             }
             self.project
                 .commit_import(file, &text, background, seconds)?;
-            self.project.set_mode(self.mode)?;
+            self.project.set_setup(self.setup)?;
             return Ok(if self.draft.is_silent() {
                 format!("Nenhuma fala ouvida. O áudio foi guardado em \"{id}\" mesmo assim.")
             } else {
@@ -785,7 +794,7 @@ impl Speech {
             }
             self.project.replace(Stage::Transcript, &text)?;
             self.project.replace(Stage::Background, background)?;
-            self.project.set_mode(self.mode)?;
+            self.project.set_setup(self.setup)?;
             return Ok(format!(
                 "Transcrição refeita em \"{id}\". A versão anterior está na pasta do projeto.\n\n{text}"
             ));
@@ -793,7 +802,7 @@ impl Speech {
 
         let counted = self.project.add_seconds(seconds);
         self.note(counted);
-        let kept = self.project.set_mode(self.mode);
+        let kept = self.project.set_setup(self.setup);
         self.note(kept);
         if !text.is_empty() {
             self.save(&text);
@@ -827,7 +836,10 @@ mod tests {
     fn speech(project: &Project, job: Job) -> Speech {
         Speech {
             project: project.clone(),
-            mode: Mode::Meeting,
+            setup: Setup {
+                mode: Mode::Meeting,
+                language: Language::English,
+            },
             job,
             draft: Draft::new(project.read(Stage::Transcript).unwrap()),
             partial: String::new(),
@@ -850,7 +862,11 @@ mod tests {
         assert!(session.list().contains(&id));
         assert!(session.read("../fora", None).is_err());
         assert!(session.stop(Duration::ZERO).is_err());
-        assert!(session.reprocess(&id, None, Duration::ZERO).is_err());
+        assert!(
+            session
+                .reprocess(&id, Asked::default(), Duration::ZERO)
+                .is_err()
+        );
     }
 
     #[test]
@@ -883,9 +899,15 @@ mod tests {
         let saved = session.project(&id).unwrap();
         assert_eq!((saved.title(), saved.seconds()), ("Pinte de azul", 2.0));
         assert_eq!(saved.mode(), Mode::Meeting);
-        assert_eq!(chosen(None, Some(&saved)), Mode::Meeting);
-        assert_eq!(chosen(Some(Mode::Dictation), Some(&saved)), Mode::Dictation);
-        assert_eq!(chosen(None, None), Mode::Dictation);
+        assert_eq!(Asked::default().over(Some(&saved)), saved.setup());
+        let dictation = Asked {
+            mode: Some(Mode::Dictation),
+            language: None,
+        };
+        let setup = dictation.over(Some(&saved));
+        assert_eq!(setup.mode, Mode::Dictation);
+        assert_eq!(setup.language, Language::English);
+        assert_eq!(Asked::default().over(None), Setup::default());
     }
 
     #[test]
@@ -898,7 +920,7 @@ mod tests {
         assert_eq!(local_file(file.to_str().unwrap()).unwrap(), file);
         assert!(
             session
-                .import(None, &[], None, Duration::ZERO, || false)
+                .import(None, &[], Asked::default(), Duration::ZERO, || false)
                 .is_err()
         );
         assert!(session.list().contains("Nenhum projeto"));

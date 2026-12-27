@@ -48,6 +48,12 @@ Mudar o modo de um projeto não altera o texto que já existe; use ↻ para refa
 
 O app só grava o microfone. Numa chamada com fones de ouvido, os outros participantes não são ouvidos: use alto-falantes ou importe a gravação da chamada.
 
+## Idioma
+
+Ao lado do modo, escolha o idioma predominante da fala: português (o padrão), inglês, espanhol, francês, alemão ou italiano. Ele fica salvo em cada projeto e vale para gravar, importar e ↻. Termos soltos de outro idioma, como "deploy", continuam no texto.
+
+O modelo ao vivo não aceita um idioma e às vezes muda sozinho para o inglês. Quando isso acontece, o de revisão assume a prévia, que passa a atualizar mais devagar até a próxima pausa. Enquanto o modelo de revisão não carrega, essa correção não existe; depois, use ↻.
+
 ## Importar áudios
 
 Pelo botão ao lado do microfone, com Ctrl+O ou soltando os arquivos na janela. Eles entram no projeto aberto ou, sem nenhum aberto, em um novo.
@@ -66,7 +72,7 @@ Cada projeto é uma pasta comum em `Documentos/Ars et Labor`:
 - `lapidado.md`: versão da LLM
 - `*.anterior.md`, `*.anterior-2.md`...: versões guardadas sempre que uma etapa é refeita
 - `ao-fundo.md`: conversas próximas e ruídos, separados da transcrição
-- `projeto.json`: título, data, duração e modo
+- `projeto.json`: título, data, duração, modo e idioma
 
 `ARS_ET_LABOR_HOME` e `ARS_ET_LABOR_MODELS` trocam as pastas de projetos e de modelos.
 
@@ -97,6 +103,7 @@ No WSL, use o mesmo `.exe` pelo caminho `/mnt/c/...`. Em outros clientes, aponte
 | `abrir_pasta` | abrir a pasta do projeto |
 
 - **Modo:** `gravar`, `importar_audios` e `refazer_transcricao` aceitam `modo`: `ditado` ou `reuniao`. Sem ele, vale o do projeto.
+- **Idioma:** as mesmas ferramentas aceitam `idioma`: `pt`, `en`, `es`, `fr`, `de` ou `it`.
 - **Tarefas longas:** cada chamada responde em até uns 45 segundos. O que não terminou continua em segundo plano, e `estado` acompanha.
 - **Microfone:** `gravar` abre o microfone de verdade. Deixe essa ferramenta pedindo confirmação no seu cliente. Se o cliente fechar, a gravação para e é salva; se ele matar o processo, o áudio gravado até ali fica na pasta.
 - **Privacidade:** o que uma ferramenta devolve, inclusive a transcrição, vai para a LLM do cliente que a chamou.
@@ -130,9 +137,9 @@ cargo run --release -p ars-core --example transcribe -- conversa.wav --meeting
 - **Quem falou:** numa reunião, ao parar, a gravação inteira é separada por voz (pyannote segmentation 3.0 e CAM++), e cada frase vai para quem a disse: "Pessoa 1:", "Pessoa 2:". Com uma pessoa só, não há marcação. O Cohere não informa horários, então o texto dele é alinhado ao do Parakeet, que informa. Em conversas montadas com o FLEURS (8 de cada tipo, voz masculina e feminina), uma pessoa nunca virou duas; com duas, a contagem acertou em 7 de 8, e em 5 de 8 com música.
 - **Repetições:** o revisor às vezes trava ("não, não, não...") e engole o resto. Quando isso acontece, o bloco é dividido na maior pausa e revisado de novo.
 - **Refazer:** o botão ↻ (Ctrl+Shift+R) transcreve de novo a partir do áudio original, para aproveitar modelos e regras mais novos. O texto só é trocado no fim, e nenhuma versão guardada é sobrescrita. Lapidar também pode ser repetido quando quiser.
-- **Invenções:** o revisor pode criar frases a partir de ruído, então só vale quando concorda com o modelo ao vivo.
+- **Invenções:** o revisor pode criar frases a partir de ruído, então só vale quando concorda com o modelo ao vivo, ou quando este saiu do idioma do projeto.
 - **Limites conhecidos:** alguém falando perto e alto entra no texto; se o vizinho falar antes de você, a voz dele é aceita; sem uma pausa entre você e o vizinho, as falas ficam no mesmo trecho; vozes parecidas podem ser juntadas; a numeração das pessoas recomeça a cada gravação.
-- **Idioma:** o Cohere exige o idioma de antemão, e hoje ele é fixo em português (`LANGUAGE`, em `speech.rs`).
+- **Idioma:** o Cohere exige o idioma de antemão; o Parakeet o escolhe sozinho. A saída do Parakeet é conferida pelas palavras de ligação (`language.rs`), e o bloco que saiu do idioma fecha na primeira pausa, porque um bloco novo costuma voltar ao normal.
 - **Embeddings:** não economizam tokens ao conversar com Claude ou ChatGPT, que só recebem texto. Servem para busca: com muitos projetos, dá para enviar só os trechos relevantes. Ficam para quando essa busca existir.
 - **Importação:** o Symphonia lê os formatos, com o `symphonia-opus` para o Opus. Tudo em Rust, sem precisar do ffmpeg.
 - **AAC:** o codificador é o FDK-AAC, da Fraunhofer. Reveja a licença e as patentes antes de distribuir o app comercialmente.
