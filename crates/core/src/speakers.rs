@@ -12,8 +12,9 @@ const FAR_DB: f32 = 10.0;
 /// ...e cuja voz não se parece com a de nenhum deles.
 const SAME_VOICE: f32 = 0.35;
 const REMEMBERED: usize = 40;
-/// Distância a partir da qual duas vozes são pessoas diferentes.
-const NEW_PERSON: f32 = 0.65;
+/// Distância que separa vozes ao dividir a gravação. Baixa de propósito: é melhor dividir demais,
+/// porque [`people::group`](crate::people::group) junta depois, comparando trecho a trecho.
+const NEW_VOICE: f32 = 0.4;
 
 #[derive(Debug, Clone)]
 pub struct Voice {
@@ -31,7 +32,7 @@ pub fn load_extractor(model: &Path) -> Result<SpeakerEmbeddingExtractor> {
     .context("não foi possível carregar o modelo de vozes")
 }
 
-/// Separa uma gravação pronta por pessoa, sem saber de antemão quantas são.
+/// Divide uma gravação pronta em trechos de uma voz só.
 pub fn load_diarizer(
     turns: &Path,
     voices: &Path,
@@ -43,7 +44,7 @@ pub fn load_diarizer(
     config.segmentation.num_threads = threads;
     config.embedding.model = file(voices);
     config.embedding.num_threads = threads;
-    config.clustering.threshold = NEW_PERSON;
+    config.clustering.threshold = NEW_VOICE;
     config.min_duration_on = 0.2;
     config.min_duration_off = 0.3;
     OfflineSpeakerDiarization::create(&config)

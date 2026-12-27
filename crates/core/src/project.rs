@@ -340,7 +340,7 @@ pub fn title_from(text: &str) -> String {
         .next()
         .unwrap_or_default();
     let sentence = match sentence.split_once(": ") {
-        Some((label, said)) if label.starts_with("Pessoa ") => said,
+        Some((label, said)) if crate::names::is_label(label) => said,
         _ => sentence,
     };
     let mut words = sentence.split_whitespace();

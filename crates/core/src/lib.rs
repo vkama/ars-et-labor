@@ -8,6 +8,8 @@ pub mod llm;
 pub mod media;
 pub mod mode;
 pub mod models;
+pub mod names;
+pub mod people;
 pub mod project;
 pub mod speakers;
 pub mod speech;

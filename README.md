@@ -40,13 +40,22 @@ Escolha acima do microfone. O modo fica salvo em cada projeto e vale para gravar
 | Para | uma ou mais pessoas falando com o app | pessoas conversando entre si |
 | Voz baixa e desconhecida | vai para "Ao fundo" | é um participante: entra no texto |
 | Detector de voz | mais rigoroso | mais sensível, para ouvir quem está longe |
-| Quem falou | não separa | "Pessoa 1:", "Pessoa 2:", ao parar |
+| Quem falou | não separa | "Pessoa 1:", "Pessoa 2:" ou o nome, ao parar |
 | Prévia ao vivo | a cada 0,5 s | a cada 2 s, para sobrar processador para a revisão |
 | Lapidar | texto corrido, só com a versão final das ideias | mantém cada fala com quem a disse, inclusive as discordâncias |
 
 Mudar o modo de um projeto não altera o texto que já existe; use ↻ para refazê-lo. Projetos antigos com falas marcadas abrem como reunião, e os outros, como ditado.
 
 O app só grava o microfone. Numa chamada com fones de ouvido, os outros participantes não são ouvidos: use alto-falantes ou importe a gravação da chamada.
+
+### Nomes
+
+Ao parar uma reunião, cada pessoa recebe um nome se a conversa o revelar:
+
+- **Alguém se apresenta:** "meu nome é Patrícia", "aqui é o Ricardo".
+- **Alguém é chamado e responde:** depois de "João, você terminou?", quem fala em seguida deve ser o João. Um chamado basta se a voz combinar com o nome; se o tom não permitir dizer, são precisos dois.
+
+Falar de alguém ("o Carlos não veio") não conta. Na dúvida, fica "Pessoa 1", porque um nome errado é pior que nenhum. As regras são para o português. O tom da voz é só um indício, usado para conferir nomes, e não aparece no texto nem é salvo.
 
 ## Idioma
 
@@ -134,7 +143,9 @@ cargo run --release -p ars-core --example transcribe -- conversa.wav --meeting
 - **Fala, em dois passos:** o Parakeet TDT 0.6B v3 mostra o texto ao vivo, e o Cohere Transcribe 2B (03-2026) revisa cada bloco de até uns 30 segundos em segundo plano. Os dois rodam na CPU, via sherpa-onnx, em int8. Em 20 frases do FLEURS pt-BR com ruído (5 dB), o erro por palavra foi de 8,5% no Parakeet e 7,2% no Cohere.
 - **Contexto:** os modelos erram muito mais em trechos curtos, por isso a unidade de transcrição é o bloco, não a frase.
 - **Ruído:** o som não passa por filtro. Nos testes, isolar a voz antes de transcrever (VoxLock) subiu o erro com música de 1,8% para 6,5% no Cohere. Em vez disso, no ditado, cada trecho é atribuído a alguém: só vai para "Ao fundo" se estiver 10 dB abaixo do volume habitual **e** a voz não parecer com nenhuma já aceita.
-- **Quem falou:** numa reunião, ao parar, a gravação inteira é separada por voz (pyannote segmentation 3.0 e CAM++), e cada frase vai para quem a disse: "Pessoa 1:", "Pessoa 2:". Com uma pessoa só, não há marcação. O Cohere não informa horários, então o texto dele é alinhado ao do Parakeet, que informa. Em conversas montadas com o FLEURS (8 de cada tipo, voz masculina e feminina), uma pessoa nunca virou duas; com duas, a contagem acertou em 7 de 8, e em 5 de 8 com música.
+- **Quem falou:** numa reunião, ao parar, a gravação inteira é dividida em trechos de uma voz só (pyannote segmentation 3.0). Cada trecho ganha uma impressão vocal (CAM++) e um tom, medido por FFT, e os trechos parecidos são agrupados (`people.rs`). Com uma pessoa só, não há marcação. O Cohere não informa horários, então o texto dele é alinhado ao do Parakeet, que informa. Em 48 conversas montadas com 6 vozes do MLS que não serviram para o ajuste, de 1 a 5 pessoas, a contagem acertou em 42; o agrupamento anterior, em 32. A fala atribuída à pessoa errada caiu de 15% para 8%.
+- **Impressão vocal:** um espectro médio por FFT confundiu pessoas em 11% a 17% das comparações; o CAM++, em 0,5%, melhor que outros sete modelos testados.
+- **Nomes:** saem do texto, por regras locais (`names.rs`), sem LLM.
 - **Repetições:** o revisor às vezes trava ("não, não, não...") e engole o resto. Quando isso acontece, o bloco é dividido na maior pausa e revisado de novo.
 - **Refazer:** o botão ↻ (Ctrl+Shift+R) transcreve de novo a partir do áudio original, para aproveitar modelos e regras mais novos. O texto só é trocado no fim, e nenhuma versão guardada é sobrescrita. Lapidar também pode ser repetido quando quiser.
 - **Invenções:** o revisor pode criar frases a partir de ruído, então só vale quando concorda com o modelo ao vivo, ou quando este saiu do idioma do projeto.

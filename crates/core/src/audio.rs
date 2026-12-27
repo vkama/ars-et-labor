@@ -479,12 +479,12 @@ pub fn spawn_pipeline(
         }
         drop(review_tx);
         let spoken = reviewing.join().unwrap_or_default();
-        if setup.mode.separates_people()
-            && !spoken.is_empty()
-            && !cancelled.load(Ordering::Relaxed)
-            && let Some(text) = conversation::write(&spoken, &engine.turns(&whole))
+        if setup.mode.separates_people() && !spoken.is_empty() && !cancelled.load(Ordering::Relaxed)
         {
-            sink(Event::Conversation(text));
+            let (turns, genders) = engine.turns(&whole);
+            if let Some(text) = conversation::write(&spoken, &turns, &genders) {
+                sink(Event::Conversation(text));
+            }
         }
         let seconds = writing.join().unwrap_or_default();
         sink(Event::Done { seconds });

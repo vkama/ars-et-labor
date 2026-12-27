@@ -12,6 +12,7 @@ use crate::{
     Event, Language, PARAGRAPH_PAUSE, Setup, Sink,
     conversation::{Turn, Word, normalized},
     models::ModelPaths,
+    people::{self, Gender, Segment, ToneMeter},
     speakers::{self, Operators},
 };
 use anyhow::{Context, Result};
@@ -180,17 +181,43 @@ impl Engine {
         Review::Replace(text)
     }
 
-    /// Separa a gravação inteira em turnos de fala, um por voz.
-    pub fn turns(&self, samples: &[f32]) -> Vec<Turn> {
+    /// Separa a gravação inteira em turnos de fala. Cada turno aponta para uma pessoa, e a lista
+    /// traz o que o tom da voz de cada uma indica.
+    pub fn turns(&self, samples: &[f32]) -> (Vec<Turn>, Vec<Option<Gender>>) {
         let Some(result) = self.diarizer.process(samples) else {
-            return Vec::new();
+            return Default::default();
         };
-        let turn = |s: OfflineSpeakerDiarizationSegment| Turn {
-            start: s.start,
-            end: s.end,
-            speaker: s.speaker,
-        };
-        result.sort_by_start_time().into_iter().map(turn).collect()
+        let meter = ToneMeter::default();
+        let mut turns = Vec::new();
+        let mut segments = Vec::new();
+        let mut tones = Vec::new();
+        for part in result.sort_by_start_time() {
+            let at = |seconds: f32| ((seconds * RATE as f32) as usize).min(samples.len());
+            let (from, to) = (at(part.start), at(part.end));
+            let heard = &samples[from.min(to)..to];
+            // Dez segundos já descrevem bem uma voz.
+            let tone = meter.frames(&heard[..heard.len().min(10 * SECOND)]);
+            segments.push(Segment {
+                seconds: part.end - part.start,
+                voice: speakers::listen(&self.voices, RATE, heard).map(|v| v.embedding),
+                tone: people::typical_tone(tone.clone()),
+            });
+            tones.push(tone);
+            turns.push(Turn {
+                start: part.start,
+                end: part.end,
+                speaker: 0,
+            });
+        }
+        let people = people::group(&segments);
+        let count = people.iter().max().map_or(0, |last| last + 1);
+        let mut frames = vec![Vec::new(); count];
+        for ((turn, tone), &person) in turns.iter_mut().zip(tones).zip(&people) {
+            turn.speaker = person;
+            frames[person].extend(tone);
+        }
+        let gender = |f| people::typical_tone(f).and_then(Gender::from_tone);
+        (turns, frames.into_iter().map(gender).collect())
     }
 }
 

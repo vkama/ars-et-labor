@@ -244,16 +244,16 @@ Reescreva-o como a pessoa gostaria de tê-lo escrito.
 
 - Quando a pessoa se corrige no meio da fala, fique só com a versão final. \
 \"Pinta de azul... não, melhor, pinte de amarelo claro\" vira \"Pinte de amarelo claro\".
-- Se as falas vierem marcadas com \"Pessoa 1:\", \"Pessoa 2:\", mantenha a marcação, um parágrafo \
-por fala, e nunca passe o que uma pessoa disse para outra.
+- Se as falas vierem marcadas com \"Pessoa 1:\" ou o nome de alguém, como \"João:\", mantenha a \
+marcação, um parágrafo por fala, e nunca passe o que uma pessoa disse para outra.
 - Use Markdown só quando a fala pedir: listas para enumerações, parágrafos para mudanças de assunto.";
 
 const MEETING: &str = "\
 O texto entre <transcricao> e </transcricao> é uma conversa entre pessoas, transcrita \
 automaticamente. Deixe cada fala clara de ler, sem mudar quem disse nem o que foi dito.
 
-- Mantenha as marcações \"Pessoa 1:\", \"Pessoa 2:\" e a ordem das falas, um parágrafo por fala. \
-Nunca passe o que uma pessoa disse para outra. Se não houver marcação, não invente.
+- Mantenha as marcações, como \"Pessoa 1:\" ou \"João:\", e a ordem das falas, um parágrafo por \
+fala. Não troque um número por um nome. Nunca passe o que uma pessoa disse para outra. Se não houver marcação, não invente.
 - Quando alguém corrige a si mesmo, fique só com a versão final. Quando uma pessoa discorda de \
 outra ou a corrige, isso não é autocorreção: mantenha as duas falas.
 - Pode tirar interjeições de quem só acompanha (\"aham\", \"certo\"), mas nunca uma resposta, um \
