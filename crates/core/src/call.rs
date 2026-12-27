@@ -1,4 +1,4 @@
-//! Reunião online: o som do computador (os outros) e o microfone (quem usa o app) viram uma
+//! Conversa online: o som do computador (os outros) e o microfone (quem usa o app) viram uma
 //! gravação só. Serve para qualquer programa, porque ouve o que o Windows toca, não o programa.
 
 use anyhow::Result;
@@ -64,7 +64,7 @@ impl Computer {
         _: Sender<Vec<f32>>,
         _: impl FnOnce(anyhow::Error) + Send + 'static,
     ) -> Result<Self> {
-        anyhow::bail!("gravar reuniões online só funciona no Windows, por enquanto")
+        anyhow::bail!("gravar conversas online só funciona no Windows, por enquanto")
     }
 }
 
@@ -83,7 +83,7 @@ mod windows {
 
     impl Capture {
         /// Ouve os programas, não um aparelho: trocar de fone ou baixar o volume no meio da
-        /// reunião não interrompe nada. Excluir este processo deixa de fora o player do app.
+        /// conversa não interrompe nada. Excluir este processo deixa de fora o player do app.
         pub(super) fn open() -> Result<Self> {
             wasapi::initialize_mta().ok()?;
             let mut client =
@@ -182,7 +182,7 @@ struct Track {
 
 impl Track {
     fn push(&mut self, samples: &[f32]) {
-        // Os relógios dos aparelhos não batem exatamente. Numa reunião longa, o atraso que
+        // Os relógios dos aparelhos não batem exatamente. Numa conversa longa, o atraso que
         // sobraria sai nas pausas, sem cortar a fala.
         let quiet = samples.iter().all(|s| s.abs() < 0.003);
         if self.queue.len() < 3 * CUSHION || !quiet {

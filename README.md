@@ -35,7 +35,7 @@ O código é portável, mas até agora só foi compilado e testado no Windows.
 | Atalho | Ação |
 | --- | --- |
 | Ctrl+R | Gravar / parar |
-| Ctrl+M | Gravar uma reunião online |
+| Ctrl+M | Gravar uma conversa online |
 | Ctrl+L | Lapidar |
 | Ctrl+O | Importar áudios |
 | Ctrl+N | Novo projeto |
@@ -44,35 +44,40 @@ O código é portável, mas até agora só foi compilado e testado no Windows.
 | Ctrl+Shift+Espaço | Voltar 5 segundos e ouvir |
 | Ctrl+Shift+E | Cortar o áudio do trecho selecionado e ouvir o corte |
 
-## Ditado ou reunião
+## Ditado ou conversa
 
 Escolha acima do microfone. O modo fica salvo em cada projeto e vale para gravar, importar, ↻ e Lapidar.
 
-| | Ditado | Reunião |
+| | Ditado | Conversa |
 | --- | --- | --- |
-| Para | uma ou mais pessoas falando com o app | pessoas conversando entre si |
+| Para | uma ou mais pessoas falando com o app | pessoas falando entre si: reunião, entrevista, aula, bate-papo |
 | Voz baixa e desconhecida | vai para "Ao fundo" | é um participante: entra no texto |
 | Detector de voz | mais rigoroso | mais sensível, para ouvir quem está longe |
 | Quem falou | não separa | "Pessoa 1:", "Pessoa 2:" ou o nome, ao parar |
 | Prévia ao vivo | a cada 0,5 s | a cada 2 s, para sobrar processador para a revisão |
 | Lapidar | texto corrido, só com a versão final das ideias | mantém cada fala com quem a disse, inclusive as discordâncias |
 
-Mudar o modo de um projeto não altera o texto que já existe; use ↻ para refazê-lo. Projetos antigos com falas marcadas abrem como reunião, e os outros, como ditado.
+**Gravou uma conversa como ditado?** Dá para corrigir a qualquer momento:
 
-### Reunião online
+- **Durante a gravação:** clique em Conversa, sem parar. O app ouve de novo o que já foi gravado, no modo certo, e continua. O caminho inverso também vale.
+- **Depois de parar:** clique em Conversa e em **Refazer como conversa**. Se o app notar mais de uma voz num ditado, ele mesmo oferece. A versão anterior do texto fica na pasta do projeto.
 
-O botão **Reunião online** (Ctrl+M) começa um projeto novo, em modo reunião, e grava o som do computador junto com o microfone. Serve para Zoom, Google Meet no navegador ou qualquer outro programa, com fones ou alto-falantes. Para encerrar, use o botão de parar ou Ctrl+R.
+Fora da gravação, mudar o modo de um projeto não altera sozinho o texto que já existe. Projetos antigos com falas marcadas abrem como conversa, e os outros, como ditado.
+
+### Conversa online
+
+O botão **Conversa online** (Ctrl+M) começa um projeto novo, em modo conversa, e grava o som do computador junto com o microfone. Serve para Zoom, Google Meet no navegador ou qualquer outro programa, com fones ou alto-falantes. Para encerrar, use o botão de parar ou Ctrl+R.
 
 - **Tudo o que toca entra:** música, vídeos e avisos de outros programas também são gravados. Só o som do próprio app fica de fora.
 - **Mudo na chamada não vale para o app:** quem se silencia no Zoom ou no Meet continua sendo gravado aqui.
-- **Continuar:** o microfone grande, num projeto aberto, grava só o microfone. Para voltar a gravar a chamada, use Reunião online de novo, em outro projeto.
+- **Continuar:** o microfone grande, num projeto aberto, grava só o microfone. Para voltar a gravar a chamada, use Conversa online de novo, em outro projeto.
 - **Avise os participantes:** os outros não veem que a conversa está sendo gravada.
 
 Requer o Windows 10 2004 ou mais novo.
 
 ### Nomes
 
-Ao parar uma reunião, cada pessoa recebe um nome se a conversa o revelar:
+Ao parar uma conversa, cada pessoa recebe um nome se a conversa o revelar:
 
 - **Alguém se apresenta:** "meu nome é Patrícia", "aqui é o Ricardo".
 - **Alguém é chamado e responde:** depois de "João, você terminou?", quem fala em seguida deve ser o João. Um chamado basta se a voz combinar com o nome; se o tom não permitir dizer, são precisos dois.
@@ -86,7 +91,7 @@ Falar de alguém ("o Carlos não veio") não conta. Na dúvida, fica "Pessoa 1",
 O app lembra de quem fala, entre um projeto e outro. Em **Vozes**, na barra lateral, dá para ouvir um trecho de cada voz, dar um nome e ver num grafo os projetos em que ela aparece e quem mais fala neles.
 
 - **Voz sem nome em dois ou mais projetos:** o app avisa e pergunta quem é.
-- **Voz conhecida numa reunião nova:** o projeto mostra "Pessoa 2 parece ser Ana". O texto só muda se você confirmar, na transcrição e na versão lapidada, e as versões anteriores ficam guardadas.
+- **Voz conhecida numa conversa nova:** o projeto mostra "Pessoa 2 parece ser Ana". O texto só muda se você confirmar, na transcrição e na versão lapidada, e as versões anteriores ficam guardadas.
 - **Ditado:** as falas não são separadas, então o app só mostra quem reconheceu.
 - **Erros:** "Não é esta voz" separa uma aparição. Dar a uma voz o nome de outra junta as duas.
 - **Gravações antigas:** "Procurar nas gravações antigas" reconhece quem fala nelas, sem mudar os textos. Para trocar nomes nesses textos, use ↻ antes.
@@ -192,7 +197,7 @@ Outros clientes MCP podem usar o mesmo executável, por stdio, com o argumento `
 | `estado` | texto ao vivo, progresso e avisos |
 | `abrir_pasta` | abrir a pasta do projeto |
 
-- **Modo:** `gravar`, `importar_audios` e `refazer_transcricao` aceitam `modo`: `ditado` ou `reuniao`. Sem ele, vale o do projeto.
+- **Modo:** `gravar`, `importar_audios` e `refazer_transcricao` aceitam `modo`: `ditado` ou `conversa` (`reuniao`, o nome antigo, continua valendo). Sem ele, vale o do projeto.
 - **Idioma:** as mesmas ferramentas aceitam `idioma`: `pt`, `en`, `es`, `fr`, `de` ou `it`. Num projeto novo, sem ele, vale o de Configurações; o mesmo para `modo`.
 - **Tarefas longas:** cada chamada responde em até uns 45 segundos. O que não terminou continua em segundo plano, e `estado` acompanha.
 - **Microfone:** `gravar` abre o microfone de verdade. Deixe essa ferramenta pedindo confirmação no seu cliente. Se o cliente fechar, a gravação para e é salva; se ele matar o processo, o áudio gravado até ali fica na pasta.
@@ -213,7 +218,7 @@ Para testar a transcrição sem microfone:
 cargo run --release -p ars-core --example transcribe -- fala.wav --live
 ```
 
-Com `--meeting`, usa o modo reunião:
+Com `--meeting`, usa o modo conversa; com `--switch`, começa como ditado e muda para conversa na metade:
 
 ```
 cargo run --release -p ars-core --example transcribe -- conversa.wav --meeting
@@ -243,7 +248,8 @@ Com `--ensaio`, para antes do passo 4 e desfaz o 3. Se o envio falhar no meio, `
 - **Fala, em dois passos:** o Parakeet TDT 0.6B v3 mostra o texto ao vivo, e o Cohere Transcribe 2B (03-2026) revisa cada bloco de até uns 30 segundos em segundo plano. Os dois rodam na CPU, via sherpa-onnx, em int8. Em 20 frases do FLEURS pt-BR com ruído (5 dB), o erro por palavra foi de 8,5% no Parakeet e 7,2% no Cohere.
 - **Contexto:** os modelos erram muito mais em trechos curtos, por isso a unidade de transcrição é o bloco, não a frase.
 - **Ruído:** o som não passa por filtro. Nos testes, isolar a voz antes de transcrever (VoxLock) subiu o erro com música de 1,8% para 6,5% no Cohere. Em vez disso, no ditado, cada trecho é atribuído a alguém: só vai para "Ao fundo" se estiver 10 dB abaixo do volume habitual **e** a voz não parecer com nenhuma já aceita.
-- **Quem falou:** numa reunião, ao parar, a gravação inteira é dividida em trechos de uma voz só (pyannote segmentation 3.0). Cada trecho ganha uma impressão vocal (CAM++) e um tom, medido por FFT, e os trechos parecidos são agrupados (`people.rs`). Com uma pessoa só, não há marcação. O Cohere não informa horários, então o texto dele é alinhado ao do Parakeet, que informa. Em 48 conversas montadas com 6 vozes do MLS que não serviram para o ajuste, de 1 a 5 pessoas, a contagem acertou em 42; o agrupamento anterior, em 32. A fala atribuída à pessoa errada caiu de 15% para 8%.
+- **Quem falou:** numa conversa, ao parar, a gravação inteira é dividida em trechos de uma voz só (pyannote segmentation 3.0). Cada trecho ganha uma impressão vocal (CAM++) e um tom, medido por FFT, e os trechos parecidos são agrupados (`people.rs`). Com uma pessoa só, não há marcação. O Cohere não informa horários, então o texto dele é alinhado ao do Parakeet, que informa. Em 48 conversas montadas com 6 vozes do MLS que não serviram para o ajuste, de 1 a 5 pessoas, a contagem acertou em 42; o agrupamento anterior, em 32. A fala atribuída à pessoa errada caiu de 15% para 8%.
+- **Trocar o modo no meio:** a gravação recomeça do zero no modo novo, porque o ditado já descartou vozes baixas. Para isso, o áudio de um ditado também fica na memória até parar, cerca de 230 MB por hora.
 - **Impressão vocal:** um espectro médio por FFT confundiu pessoas em 11% a 17% das comparações; o CAM++, em 0,5%, melhor que outros sete modelos testados.
 - **Vozes entre projetos:** a comparação usa a média das impressões vocais de cada gravação e exige semelhança de 0,5 (0,6 no cauteloso e 0,4 no ousado), acima dos 0,35 usados dentro de uma conversa. Esses limites ainda não foram medidos com muitas vozes; por isso o app só sugere (`voices.rs`).
 - **Nomes:** saem do texto, por regras locais (`names.rs`), sem LLM.
@@ -254,7 +260,7 @@ Com `--ensaio`, para antes do passo 4 e desfaz o 3. Se o envio falhar no meio, `
 - **Idioma:** o Cohere exige o idioma de antemão; o Parakeet o escolhe sozinho. A saída do Parakeet é conferida pelas palavras de ligação (`language.rs`), e o bloco que saiu do idioma fecha na primeira pausa, porque um bloco novo costuma voltar ao normal.
 - **Embeddings:** não economizam tokens ao conversar com Claude ou ChatGPT, que só recebem texto. Servem para busca: com muitos projetos, dá para enviar só os trechos relevantes. Ficam para quando essa busca existir.
 - **Importação:** o Symphonia lê os formatos, com o `symphonia-opus` para o Opus. Tudo em Rust, sem precisar do ffmpeg.
-- **Reunião online:** o app ouve o que os programas tocam (*process loopback* do Windows), não um aparelho de som, então trocar de fone no meio não interrompe a gravação. As duas fontes são somadas no ritmo do relógio (`call.rs`): se uma para, a outra continua.
+- **Conversa online:** o app ouve o que os programas tocam (*process loopback* do Windows), não um aparelho de som, então trocar de fone no meio não interrompe a gravação. As duas fontes são somadas no ritmo do relógio (`call.rs`): se uma para, a outra continua.
 - **YouTube:** só o yt-dlp acompanha as mudanças do site, então ele é um programa à parte, e não código do app. O Deno, que ele usa para o YouTube, tem versão fixa. O yt-dlp não: quando um download falha e a cópia tem mais de um dia, o app baixa a versão mais nova e tenta de novo.
 - **Tempo das palavras:** só o Parakeet informa horários, e o texto da tela é o do Cohere, corrigido ou lapidado. Por isso o player guarda o que o Parakeet ouviu e alinha a ele o texto do momento (`timing.rs`), sem gravar horários no texto. Entre duas palavras reconhecidas, as que não coincidem dividem o tempo por igual.
 - **Cortes:** o horário do Parakeet erra até 0,4 s, e o ponto mais quieto muitas vezes fica dentro de uma palavra. Por isso `cut.rs` testa cortes a cada 30 ms em volta do horário e ouve cada lado: o corte fica onde a palavra de antes termina limpa e a de depois começa limpa. Em 21 trechos de fala sintética com horários conhecidos, 36 das 42 pontas ficaram a até 0,06 s do ponto certo, e a pior, a 0,12 s. Em 32 trechos ao acaso de dois projetos, conferidos com o Cohere, nenhuma palavra das pontas se perdeu. O M4A é montado em `m4a.rs` com os mesmos quadros AAC da prévia, sem codificar de novo, e marca onde o som começa para o atraso do codificador não tocar.

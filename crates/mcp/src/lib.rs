@@ -37,9 +37,9 @@ Ars et Labor transforma fala em texto, em português do Brasil. Cada projeto tem
 próximas e ruídos). A transcrição é local; só `lapidar` envia o texto para fora.
 
 Há dois modos. `ditado`: alguém fala com o app; o texto sai rápido e vozes ao longe vão para \
-`ao_fundo`. `reuniao`: conversa entre várias pessoas; todas entram no texto e as falas saem \
+`ao_fundo`. `conversa`: várias pessoas falando entre si, como numa reunião; todas entram no texto e as falas saem \
 separadas em \"Pessoa 1:\", \"Pessoa 2:\". Escolha pelo que a pessoa descrever; o modo fica salvo no \
-projeto.
+projeto. Se uma conversa foi gravada como ditado, use `refazer_transcricao` com `modo`: `conversa`.
 
 Fluxo comum: `gravar`, a pessoa fala, `parar`, `lapidar`. Para áudios prontos ou vídeos do \
 YouTube, `importar_audios` no lugar de `gravar` e `parar`. Tarefas demoradas continuam em segundo \
@@ -84,14 +84,16 @@ impl From<Etapa> for Stage {
 #[serde(rename_all = "lowercase")]
 enum Modo {
     Ditado,
-    Reuniao,
+    /// O nome antigo continua valendo para quem já o usava.
+    #[serde(alias = "reuniao")]
+    Conversa,
 }
 
 impl From<Modo> for Mode {
     fn from(modo: Modo) -> Self {
         match modo {
             Modo::Ditado => Mode::Dictation,
-            Modo::Reuniao => Mode::Meeting,
+            Modo::Conversa => Mode::Meeting,
         }
     }
 }
@@ -148,7 +150,7 @@ struct NoProjeto {
 struct Refazer {
     /// Id do projeto, como aparece em `listar_projetos`.
     projeto: String,
-    /// `ditado` para uma pessoa falando com o app; `reuniao` para conversa entre várias pessoas.
+    /// `ditado` para uma pessoa falando com o app; `conversa` para várias pessoas falando entre si.
     /// Sem isso, vale o modo do projeto; num projeto novo, o das configurações.
     modo: Option<Modo>,
     /// Idioma predominante da fala. Sem isso, vale o do projeto; num projeto novo, o das
@@ -177,7 +179,7 @@ struct Escrever {
 struct Gravar {
     /// Id do projeto a continuar. Sem isso, começa um projeto novo.
     projeto: Option<String>,
-    /// `ditado` para uma pessoa falando com o app; `reuniao` para conversa entre várias pessoas.
+    /// `ditado` para uma pessoa falando com o app; `conversa` para várias pessoas falando entre si.
     /// Sem isso, vale o modo do projeto; num projeto novo, o das configurações.
     modo: Option<Modo>,
     /// Idioma predominante da fala. Sem isso, vale o do projeto; num projeto novo, o das
@@ -192,7 +194,7 @@ struct Importar {
     arquivos: Vec<String>,
     /// Id do projeto a continuar. Sem isso, começa um projeto novo.
     projeto: Option<String>,
-    /// `ditado` para uma pessoa falando com o app; `reuniao` para conversa entre várias pessoas.
+    /// `ditado` para uma pessoa falando com o app; `conversa` para várias pessoas falando entre si.
     /// Sem isso, vale o modo do projeto; num projeto novo, o das configurações.
     modo: Option<Modo>,
     /// Idioma predominante da fala. Sem isso, vale o do projeto; num projeto novo, o das

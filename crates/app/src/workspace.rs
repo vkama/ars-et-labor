@@ -161,6 +161,15 @@ struct Redo {
     abandoned: bool,
 }
 
+/// Convite para refazer o que já foi gravado com outra configuração.
+struct Offer {
+    /// Pasta do projeto a que ele se refere.
+    dir: PathBuf,
+    text: String,
+    action: String,
+    setup: Setup,
+}
+
 pub struct Workspace {
     root: PathBuf,
     projects: Vec<Project>,
@@ -180,6 +189,8 @@ pub struct Workspace {
     live_partial: String,
     live_scroll: ScrollHandle,
     last_live_save: Instant,
+    /// "Ao fundo" antes da gravação em andamento, para ela poder recomeçar em outro modo.
+    background_before: String,
     levels: VecDeque<f32>,
     /// Preparo do modelo de revisão; `None` quando pronto ou indisponível.
     reviewer: Option<Progress>,
@@ -207,6 +218,7 @@ pub struct Workspace {
     /// Enquanto existir, os servidores MCP sabem que a janela está aberta.
     _mcp_window: Option<std::fs::File>,
     notice: Option<String>,
+    offer: Option<Offer>,
     sidebar_open: bool,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -261,6 +273,7 @@ impl Workspace {
             live_partial: String::new(),
             live_scroll: ScrollHandle::new(),
             last_live_save: Instant::now(),
+            background_before: String::new(),
             levels: VecDeque::from(vec![0.0; BARS]),
             reviewer: None,
             reviewer_pending: false,
@@ -280,6 +293,7 @@ impl Workspace {
             mcp_connecting: false,
             _mcp_window: None,
             notice,
+            offer: None,
             sidebar_open: true,
             focus,
             _subscriptions: vec![edited, selected, quitting, activated],
@@ -540,22 +554,61 @@ impl Workspace {
 
     /// `label` é o que acabou de ser escolhido.
     fn set_setup(&mut self, setup: Setup, label: &str, cx: &mut Context<Self>) {
-        if self.is_busy() || setup == self.setup() {
+        if setup == self.setup() {
+            return;
+        }
+        if let Phase::Recording { recording, .. } = &self.phase {
+            // O modo pode ser corrigido sem parar: a gravação é ouvida de novo desde o começo.
+            if let Some(project) = self.current.clone()
+                && setup.language == project.setup().language
+            {
+                recording.switch(setup.mode);
+                self.update_project(project.dir(), cx, |p| p.set_setup(setup));
+            }
+            return;
+        }
+        if self.is_busy() {
             return;
         }
         self.notice = None;
+        self.offer = None;
         match self.current.clone() {
             Some(project) => {
                 self.update_project(project.dir(), cx, |p| p.set_setup(setup));
                 if self.notice.is_none() && !project.audios().is_empty() {
-                    self.notice = Some(format!(
-                        "{label}: vale para o que vier agora. Para refazer o que já foi gravado, use ↻."
-                    ));
+                    self.offer = Some(Offer {
+                        dir: project.dir().to_path_buf(),
+                        text: format!(
+                            "{label} vale para o que vier agora. E o que já foi gravado?"
+                        ),
+                        action: match setup.mode == project.mode() {
+                            true => format!("Refazer em {}", label.to_lowercase()),
+                            false => format!("Refazer como {}", label.to_lowercase()),
+                        },
+                        setup,
+                    });
                 }
             }
             None => self.new_setup = setup,
         }
         cx.notify();
+    }
+
+    /// Aceita o convite na tela: troca a configuração, se preciso, e refaz a transcrição.
+    fn accept_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_reprocess() {
+            return;
+        }
+        let Some(offer) = self.offer.take() else {
+            return;
+        };
+        if self.current.as_ref().is_some_and(|p| p.dir() == offer.dir) {
+            self.notice = None;
+            self.update_project(&offer.dir, cx, |p| p.set_setup(offer.setup));
+            if self.notice.is_none() {
+                self.reprocess(&Reprocess, window, cx);
+            }
+        }
     }
 
     // --- Gravação ---------------------------------------------------------------------------
@@ -587,7 +640,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Grava o microfone e o som do computador. É sempre um projeto novo: a reunião começa sem
+    /// Grava o microfone e o som do computador. É sempre um projeto novo: a conversa começa sem
     /// depender do que está aberto na tela.
     fn record_call(&mut self, _: &RecordCall, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.phase, Phase::Ready) && self.watching().is_none() {
@@ -618,6 +671,7 @@ impl Workspace {
             }
         };
         let text = project.read(Stage::Transcript)?;
+        self.background_before = project.read(Stage::Background)?;
 
         let (tx, rx) = async_channel::unbounded();
         let sink = Arc::new(move |event| drop(tx.try_send(event)));
@@ -655,6 +709,7 @@ impl Workspace {
         self.page = Page::Projects;
         self.stop_listening(window, cx);
         self.heard.clear();
+        self.offer = None;
         self.live = Draft::new(base);
         self.live_partial.clear();
         self.live_scroll.scroll_to_bottom();
@@ -903,6 +958,12 @@ impl Workspace {
                     redo.length = Some(seconds);
                 }
             }
+            Event::Restarted => {
+                self.live.restart();
+                self.live_partial.clear();
+                let restored = project.restore(Stage::Background, &self.background_before);
+                self.report(restored, cx);
+            }
             Event::Conversation(text) => {
                 self.live.replace_all(text);
                 let text = self.live.text();
@@ -937,6 +998,17 @@ impl Workspace {
                 // Um aviso aqui é de erro na gravação; lapidar o apagaria da tela.
                 let failed = self.notice.is_some();
                 self.update_project(project.dir(), cx, |p| p.add_seconds(seconds));
+                if project.mode() == Mode::Dictation && self.heard.len() > 1 {
+                    self.offer = Some(Offer {
+                        dir: project.dir().to_path_buf(),
+                        text: "Parece que mais de uma pessoa falou. Era uma conversa?".into(),
+                        action: "Refazer como conversa".into(),
+                        setup: Setup {
+                            mode: Mode::Meeting,
+                            ..project.setup()
+                        },
+                    });
+                }
                 self.remember_voices(&project, false, cx);
                 let text = self.live.text();
                 if !text.is_empty() {
@@ -1671,6 +1743,67 @@ impl Workspace {
         })
     }
 
+    fn render_offer(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let theme = cx.theme().clone();
+        let current = self.current.as_ref()?;
+        let offer = self.offer.as_ref().filter(|o| o.dir == current.dir())?;
+        let ready = self.can_reprocess();
+        Some(
+            div()
+                .max_w(PAGE_WIDTH)
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(theme.radius)
+                .bg(theme.muted)
+                .text_sm()
+                .child(div().min_w_0().child(offer.text.clone()))
+                .child(
+                    Button::new("accept-offer")
+                        .primary()
+                        .xsmall()
+                        .label(offer.action.clone())
+                        .tooltip(if ready {
+                            "Ouve o áudio de novo. O texto atual fica guardado na pasta do projeto"
+                        } else {
+                            "Disponível quando o modelo de revisão e a lapidação terminarem"
+                        })
+                        .disabled(!ready)
+                        .on_click(cx.listener(|this, _, window, cx| this.accept_offer(window, cx))),
+                )
+                .child(
+                    Button::new("dismiss-offer")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip("Deixar como está")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.offer = None;
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+
+    /// Durante a gravação, diz que o modo ainda pode mudar: é comum gravar sem escolher um.
+    fn render_mode_hint(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let Phase::Recording { .. } = self.phase else {
+            return None;
+        };
+        let hint = match self.setup().mode {
+            Mode::Dictation => "É uma conversa? Clique em Conversa, sem parar de gravar.",
+            Mode::Meeting => "As falas saem separadas por pessoa quando você parar.",
+        };
+        Some(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(hint),
+        )
+    }
+
     fn render_provider(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let current = self.settings.provider;
         let workspace = cx.entity().downgrade();
@@ -1729,7 +1862,7 @@ impl Workspace {
     }
 
     fn render_modes(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let live = self.is_busy();
+        let locked = self.is_busy() && !matches!(self.phase, Phase::Recording { .. });
         let setup = self.setup();
         div()
             .flex()
@@ -1745,7 +1878,7 @@ impl Workspace {
                         Mode::Meeting => "Várias pessoas conversando, separadas no fim",
                     })
                     .selected(mode == setup.mode)
-                    .disabled(live)
+                    .disabled(locked)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let setup = Setup {
                             mode,
@@ -1867,7 +2000,9 @@ impl Workspace {
             .pt_4()
             .pb_6()
             .children(self.render_notice(cx))
+            .children(self.render_offer(cx))
             .child(self.render_modes(cx))
+            .children(self.render_mode_hint(cx))
             .child(
                 div()
                     .flex()
@@ -1918,9 +2053,9 @@ impl Workspace {
                                 .ghost()
                                 .small()
                                 .icon(gpui_kit::assets::IconName::Headset)
-                                .when(self.current.is_none(), |b| b.label("Reunião online"))
+                                .when(self.current.is_none(), |b| b.label("Conversa online"))
                                 .tooltip(
-                                    "Gravar uma reunião do Zoom, do Meet ou de qualquer programa: \
+                                    "Gravar uma reunião ou chamada do Zoom, do Meet ou de qualquer programa: \
                                      o som do computador e o seu microfone (Ctrl+M)",
                                 )
                                 .disabled(!matches!(self.phase, Phase::Ready))

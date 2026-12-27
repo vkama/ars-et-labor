@@ -43,8 +43,11 @@ pub enum Event {
     Fetching(Option<f32>),
     /// Duração, em segundos, do que está sendo importado, assim que conhecida.
     Length(f32),
+    /// O modo mudou no meio da gravação, e ela será ouvida de novo desde o começo: o que veio
+    /// antes, inclusive em [`Event::Background`], não vale mais.
+    Restarted,
     /// Texto da gravação inteira com as falas separadas por pessoa; substitui todos os blocos.
-    /// Só acontece em reuniões, quando mais de uma pessoa falou.
+    /// Só acontece em conversas, quando mais de uma pessoa falou.
     Conversation(String),
     /// Quem falou na gravação, para reconhecer depois. Vem no fim, se alguém falou.
     Voices(Vec<voices::Heard>),

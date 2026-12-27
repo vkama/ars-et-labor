@@ -1,4 +1,4 @@
-//! Para que serve a gravação. Ditado e reunião pedem escolhas opostas do mesmo motor de fala.
+//! Para que serve a gravação. Ditado e conversa pedem escolhas opostas do mesmo motor de fala.
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -11,7 +11,8 @@ pub enum Mode {
     #[default]
     Dictation,
     /// Várias pessoas entre si: todas entram no texto, até as distantes do microfone, e as
-    /// falas são separadas por pessoa no fim.
+    /// falas são separadas por pessoa no fim. Na tela, "Conversa"; o nome daqui é o que está
+    /// salvo nos projetos.
     Meeting,
 }
 
@@ -21,11 +22,11 @@ impl Mode {
     pub fn label(self) -> &'static str {
         match self {
             Mode::Dictation => "Ditado",
-            Mode::Meeting => "Reunião",
+            Mode::Meeting => "Conversa",
         }
     }
 
-    /// Numa reunião, uma voz baixa e nova é um participante longe do microfone, não um vizinho.
+    /// Numa conversa, uma voz baixa e nova é um participante longe do microfone, não um vizinho.
     pub(crate) fn filters_background(self) -> bool {
         self == Mode::Dictation
     }
@@ -45,7 +46,7 @@ impl Mode {
     }
 
     /// Áudio novo necessário para refazer a prévia. Quem dita acompanha palavra por palavra;
-    /// numa reunião longa, é melhor deixar o processador para a revisão.
+    /// numa conversa longa, é melhor deixar o processador para a revisão.
     pub(crate) fn preview_every(self) -> Duration {
         match self {
             Mode::Dictation => Duration::from_millis(500),

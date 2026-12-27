@@ -310,6 +310,19 @@ impl Project {
         self.write(stage, text)
     }
 
+    /// Desfaz o que uma gravação escreveu numa etapa, sem guardar versão: `text` é o que havia.
+    pub fn restore(&self, stage: Stage, text: &str) -> Result<()> {
+        if !text.is_empty() {
+            return self.write(stage, text);
+        }
+        match fs::remove_file(self.dir.join(stage.file())) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                Err(error).context("não foi possível atualizar o projeto")
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Troca a marcação de quem fala, como "Pessoa 1", na transcrição e na versão lapidada. As
     /// versões atuais ficam guardadas. Devolve quantas falas mudaram.
     pub fn rename_speaker(&self, from: &str, to: &str) -> Result<usize> {
@@ -389,6 +402,19 @@ pub fn title_from(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_leaves_no_trace_of_the_recording() {
+        let root = tempfile::tempdir().unwrap();
+        let project = Project::create(root.path(), Mode::Dictation).unwrap();
+        project.restore(Stage::Background, "").unwrap();
+        project.write(Stage::Background, "vizinho").unwrap();
+        project.restore(Stage::Background, "").unwrap();
+        assert!(!project.has(Stage::Background));
+        project.write(Stage::Background, "antes, vizinho").unwrap();
+        project.restore(Stage::Background, "antes").unwrap();
+        assert_eq!(project.read(Stage::Background).unwrap(), "antes");
+    }
 
     #[test]
     fn round_trip() {

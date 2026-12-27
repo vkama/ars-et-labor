@@ -785,7 +785,8 @@ impl Speech {
 
     fn on_event(&mut self, event: Event) {
         match event {
-            Event::Done { .. } => {}
+            // Por aqui, o modo de uma gravação não muda no meio.
+            Event::Done { .. } | Event::Restarted => {}
             Event::Voices(voices) => self.voices = voices,
             Event::Level(level) => {
                 if self.levels.len() == LEVELS {

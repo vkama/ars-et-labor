@@ -5,7 +5,7 @@
 //! fila dele cresce.
 
 use crate::{
-    Event, Setup, Sink,
+    Event, Mode, Setup, Sink,
     call::{self, Computer},
     conversation::{self, Spoken},
     media::{self, Source},
@@ -27,7 +27,7 @@ use std::{
     io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender, channel, sync_channel},
     },
@@ -43,6 +43,45 @@ const AAC_RATES: [u32; 9] = [
 /// eventos, terminando em [`Event::Done`].
 pub struct Recording {
     signals: Sender<Signal>,
+    control: Arc<Control>,
+}
+
+/// O que dá para mudar numa transcrição em andamento.
+#[derive(Default)]
+pub struct Control {
+    cancelled: AtomicBool,
+    /// Modo pedido; `None` se ele não pode mudar no meio.
+    mode: Mutex<Option<Mode>>,
+}
+
+impl Control {
+    /// Permite [`switch`](Self::switch). Para isso, o áudio inteiro fica na memória.
+    pub fn switchable(mode: Mode) -> Self {
+        Self {
+            mode: Mutex::new(Some(mode)),
+            ..Self::default()
+        }
+    }
+
+    /// Troca o modo. A gravação é ouvida de novo desde o começo, a partir de
+    /// [`Event::Restarted`], enquanto o áudio novo continua entrando.
+    pub fn switch(&self, mode: Mode) {
+        if let Some(wanted) = &mut *self.mode.lock().unwrap_or_else(PoisonError::into_inner) {
+            *wanted = mode;
+        }
+    }
+
+    fn mode(&self) -> Option<Mode> {
+        *self.mode.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
 }
 
 enum Signal {
@@ -62,7 +101,7 @@ impl Recording {
     }
 
     /// Como [`start`](Self::start), mas junta ao microfone o som que sai do computador, para
-    /// gravar uma reunião online em qualquer programa.
+    /// gravar uma conversa online em qualquer programa.
     pub fn start_call(
         path: PathBuf,
         setup: Setup,
@@ -122,17 +161,18 @@ impl Recording {
             }
         });
         let rate = ready.recv().context("a captura de áudio não iniciou")??;
-        let recording = Self { signals };
-        spawn_pipeline(
-            Some(&path),
-            rate,
-            audio,
-            setup,
-            engine,
-            sink,
-            Arc::default(),
-        )?;
+        let control = Arc::new(Control::switchable(setup.mode));
+        let recording = Self {
+            signals,
+            control: control.clone(),
+        };
+        spawn_pipeline(Some(&path), rate, audio, setup, engine, sink, control)?;
         Ok(recording)
+    }
+
+    /// Corrige o modo sem parar de gravar; ver [`Control::switch`].
+    pub fn switch(&self, mode: Mode) {
+        self.control.switch(mode);
     }
 
     pub fn stop(self) {}
@@ -179,7 +219,7 @@ fn keep_open<S>(
 
 /// Transcrição refeita a partir de gravações salvas. Usa os mesmos eventos de uma gravação.
 pub struct Reprocessing {
-    cancelled: Arc<AtomicBool>,
+    control: Arc<Control>,
 }
 
 impl Reprocessing {
@@ -190,7 +230,7 @@ impl Reprocessing {
         engine: Arc<Engine>,
         sink: Sink,
     ) -> Result<Self> {
-        let cancelled = Arc::<AtomicBool>::default();
+        let control = Arc::<Control>::default();
         let (audio_tx, audio) = channel();
         let rate = RATE as u32;
         spawn_pipeline(
@@ -200,13 +240,13 @@ impl Reprocessing {
             setup,
             engine,
             sink.clone(),
-            cancelled.clone(),
+            control.clone(),
         )?;
-        let stop = cancelled.clone();
+        let stop = control.clone();
         thread::spawn(move || {
             for path in paths {
                 let read = read_aac(&path, |samples| {
-                    audio_tx.send(samples).is_ok() && !stop.load(Ordering::Relaxed)
+                    audio_tx.send(samples).is_ok() && !stop.is_cancelled()
                 });
                 if let Err(error) = read {
                     sink(Event::Error(format!("{error:#}")));
@@ -216,7 +256,7 @@ impl Reprocessing {
                 let _ = audio_tx.send(vec![0.0; 3 * RATE as usize]);
             }
         });
-        Ok(Self { cancelled })
+        Ok(Self { control })
     }
 
     /// Transcreve áudios de fora do app, em ordem, juntando-os em `into`, como se fossem uma
@@ -228,7 +268,7 @@ impl Reprocessing {
         engine: Arc<Engine>,
         sink: Sink,
     ) -> Result<Self> {
-        let cancelled = Arc::<AtomicBool>::default();
+        let control = Arc::<Control>::default();
         // Limitado: decodificar é bem mais rápido que gravar, e o arquivo pode ter horas.
         let (audio_tx, audio) = sync_channel(64);
         let rate = media::RATE;
@@ -239,9 +279,9 @@ impl Reprocessing {
             setup,
             engine,
             sink.clone(),
-            cancelled.clone(),
+            control.clone(),
         )?;
-        let stop = cancelled.clone();
+        let stop = control.clone();
         thread::spawn(move || {
             let mut samples = 0;
             for (i, source) in sources.iter().enumerate() {
@@ -251,26 +291,28 @@ impl Reprocessing {
                 }
                 let mut each = |block: Vec<f32>| {
                     samples += block.len();
-                    audio_tx.send(block).is_ok() && !stop.load(Ordering::Relaxed)
+                    audio_tx.send(block).is_ok() && !stop.is_cancelled()
                 };
                 let read = match source {
                     Source::File(path) => media::read(path, &mut each),
-                    Source::YouTube(video) => read_youtube(video, &sink, &stop, &mut each),
+                    Source::YouTube(video) => {
+                        read_youtube(video, &sink, &stop.cancelled, &mut each)
+                    }
                 };
                 if let Err(error) = read {
                     sink(Event::Error(format!("{error:#}")));
-                    stop.store(true, Ordering::Relaxed);
+                    stop.cancel();
                     return;
                 }
             }
             sink(Event::Length(samples as f32 / rate as f32));
         });
-        Ok(Self { cancelled })
+        Ok(Self { control })
     }
 
     /// Para assim que possível. [`Event::Done`] ainda chega.
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        self.control.cancel();
     }
 }
 
@@ -435,7 +477,7 @@ pub fn spawn_pipeline(
     setup: Setup,
     engine: Arc<Engine>,
     sink: Sink,
-    cancelled: Arc<AtomicBool>,
+    control: Arc<Control>,
 ) -> Result<()> {
     let mut writer = path.map(|p| AacWriter::create(p, rate)).transpose()?;
     let to_speech = (rate != RATE as u32)
@@ -474,28 +516,39 @@ pub fn spawn_pipeline(
         samples as f32 / rate as f32
     });
 
-    let (review_tx, to_review) = channel::<Block>();
+    // Cada troca de modo começa uma rodada, e o que sobrou da anterior é descartado. Quem revisa
+    // só avisa com a rodada travada, para nada dela chegar depois do recomeço.
+    let round = Arc::new(Mutex::new(0usize));
+    let (review_tx, to_review) = channel::<(usize, Block)>();
     let reviewing = thread::spawn({
-        let (engine, sink, cancelled) = (engine.clone(), sink.clone(), cancelled.clone());
+        let (engine, sink, control) = (engine.clone(), sink.clone(), control.clone());
+        let (round, language) = (round.clone(), setup.language);
         move || {
             let mut spoken = Vec::new();
-            for block in to_review {
-                if cancelled.load(Ordering::Relaxed) {
+            for (from, block) in to_review {
+                let current = || round.lock().unwrap_or_else(PoisonError::into_inner);
+                if control.is_cancelled() || *current() != from {
                     continue;
                 }
                 sink(Event::Processed(block.at));
                 let mut keep = |text: &str| {
-                    spoken.push(Spoken {
+                    let said = Spoken {
                         text: text.to_owned(),
                         heard: block.heard.clone(),
                         pause: block.pause,
-                    })
+                    };
+                    spoken.push((from, said))
                 };
                 if block.reviewed {
                     keep(&block.text);
                     continue;
                 }
-                let text = match engine.review(&block, setup.language) {
+                let review = engine.review(&block, language);
+                let current = current();
+                if *current != from {
+                    continue;
+                }
+                let text = match review {
                     Review::Keep => {
                         keep(&block.text);
                         continue;
@@ -520,46 +573,69 @@ pub fn spawn_pipeline(
     });
 
     thread::spawn(move || {
-        let review = |blocks: Vec<Block>| {
-            for block in blocks {
-                let _ = review_tx.send(block);
-            }
-        };
-        // A separação por pessoa precisa da gravação inteira; um ditado não a guarda.
-        let mut whole = Vec::new();
-        let mut keep = |samples: &[f32]| {
-            if setup.mode.separates_people() {
-                whole.extend_from_slice(samples);
-            }
-        };
+        let mut setup = setup;
+        let mut now = 0; // a rodada atual
+        // A separação por pessoa e a troca de modo precisam da gravação inteira; nos outros
+        // casos, o que já foi ouvido sai da memória.
+        let mut whole: Vec<f32> = Vec::new();
+        let mut fed = 0;
         let mut voices = Vec::new();
-        match Live::new(&engine, setup, sink.clone()) {
-            Ok(mut live) => {
-                while let Ok(samples) = speech.recv() {
-                    if cancelled.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    keep(&samples);
-                    review(live.push(&samples));
-                    while !cancelled.load(Ordering::Relaxed)
-                        && let Ok(samples) = speech.try_recv()
-                    {
-                        keep(&samples);
-                        review(live.push(&samples));
-                    }
-                    live.refresh_partial();
+        'round: loop {
+            let mut live = match Live::new(&engine, setup, sink.clone()) {
+                Ok(live) => live,
+                Err(error) => {
+                    sink(Event::Error(error.to_string()));
+                    break;
                 }
-                if !cancelled.load(Ordering::Relaxed) {
-                    review(live.finish());
-                    voices = live.voices();
+            };
+            loop {
+                if control.is_cancelled() {
+                    break 'round;
+                }
+                if let Some(mode) = control.mode().filter(|&mode| mode != setup.mode) {
+                    setup.mode = mode;
+                    fed = 0;
+                    let mut round = round.lock().unwrap_or_else(PoisonError::into_inner);
+                    *round += 1;
+                    now = *round;
+                    sink(Event::Restarted);
+                    continue 'round;
+                }
+                while let Ok(samples) = speech.try_recv() {
+                    whole.extend(samples);
+                }
+                if fed == whole.len() {
+                    live.refresh_partial();
+                    match speech.recv() {
+                        Ok(samples) => whole.extend(samples),
+                        // O modo pode ter mudado logo antes de parar.
+                        Err(_) if control.mode().is_some_and(|mode| mode != setup.mode) => continue,
+                        Err(_) => break,
+                    }
+                }
+                // Aos poucos, para uma troca de modo ou um cancelamento não esperar muito.
+                let end = whole.len().min(fed + RATE as usize);
+                for block in live.push(&whole[fed..end]) {
+                    let _ = review_tx.send((now, block));
+                }
+                fed = end;
+                if control.mode().is_none() && !setup.mode.separates_people() {
+                    whole.drain(..std::mem::take(&mut fed));
                 }
             }
-            Err(error) => sink(Event::Error(error.to_string())),
+            for block in live.finish() {
+                let _ = review_tx.send((now, block));
+            }
+            voices = live.voices();
+            break;
         }
         drop(review_tx);
-        let spoken = reviewing.join().unwrap_or_default();
-        if setup.mode.separates_people() && !spoken.is_empty() && !cancelled.load(Ordering::Relaxed)
-        {
+        let spoken = reviewing.join().unwrap_or_default().into_iter();
+        let spoken: Vec<_> = spoken
+            .filter(|(from, _)| *from == now)
+            .map(|s| s.1)
+            .collect();
+        if setup.mode.separates_people() && !spoken.is_empty() && !control.is_cancelled() {
             let (turns, genders, heard) = engine.turns(&whole);
             voices = heard;
             match conversation::write(&spoken, &turns, &genders) {
@@ -574,7 +650,7 @@ pub fn spawn_pipeline(
                 None => keep_main(&mut voices),
             }
         }
-        if !voices.is_empty() && !cancelled.load(Ordering::Relaxed) {
+        if !voices.is_empty() && !control.is_cancelled() {
             sink(Event::Voices(voices));
         }
         let seconds = writing.join().unwrap_or_default();
@@ -824,6 +900,16 @@ mod tests {
         fs::write(&path, b"isto nao e audio").unwrap();
         assert!(read(&path).is_err());
         assert!(read(&dir.path().join("nada.aac")).is_err());
+    }
+
+    #[test]
+    fn only_a_recording_can_switch_modes() {
+        let recording = Control::switchable(Mode::Dictation);
+        recording.switch(Mode::Meeting);
+        assert_eq!(recording.mode(), Some(Mode::Meeting));
+        let import = Control::default();
+        import.switch(Mode::Meeting);
+        assert_eq!(import.mode(), None);
     }
 
     #[test]

@@ -476,7 +476,7 @@ impl<'a> Live<'a> {
         accepted
     }
 
-    /// Quem ditou. Numa reunião, quem sabe é [`Engine::turns`].
+    /// Quem ditou. Numa conversa, quem sabe é [`Engine::turns`].
     pub fn voices(self) -> Vec<Heard> {
         let (segments, samples): (Vec<_>, Vec<_>) = self.heard.into_iter().unzip();
         let people = people::group(&segments);

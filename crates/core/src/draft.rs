@@ -30,6 +30,11 @@ impl Draft {
         }
     }
 
+    /// [`Event::Restarted`](crate::Event::Restarted)
+    pub fn restart(&mut self) {
+        self.blocks.clear();
+    }
+
     /// [`Event::Conversation`](crate::Event::Conversation)
     pub fn replace_all(&mut self, text: String) {
         let lines = text.split('\n').map(|line| match line.split_once(": ") {
@@ -100,6 +105,11 @@ mod tests {
         draft.replace_all("Pessoa 1: Oi.".into());
         assert_eq!(draft.text(), "Antes.\n\nPessoa 1: Oi.");
         assert!(!draft.is_silent());
+
+        draft.restart();
+        assert!(draft.is_silent());
+        draft.push("De novo.".into(), 0.0);
+        assert_eq!(draft.text(), "Antes.\n\nDe novo.");
 
         let mut more = Draft::new("Pessoa 1: Oi.\n\nPessoa 2: Olá.".into());
         more.replace_all("Pessoa 1: E aí?\n\nAna: Tudo.".into());

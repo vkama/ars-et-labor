@@ -2,7 +2,7 @@
 //!
 //! Com um `.aac`, refaz a transcrição como o botão do app.
 //!
-//! `cargo run -p ars-core --release --example transcribe -- fala.wav [--meeting] [--live] [--polish] [--no-review]`
+//! `cargo run -p ars-core --release --example transcribe -- fala.wav [--meeting | --switch] [--live] [--polish] [--no-review]`
 
 use ars_core::{Event, Mode, Setup, append, audio, llm, models, speech::Engine};
 use std::{
@@ -18,6 +18,8 @@ fn main() -> anyhow::Result<()> {
     } else {
         Mode::Dictation
     };
+    // Começa como ditado e vira conversa na metade, como quem escolheu o modo errado.
+    let switch = args.iter().any(|a| a == "--switch");
     let setup = Setup::from(mode);
     let live = args.iter().any(|a| a == "--live");
 
@@ -41,6 +43,7 @@ fn main() -> anyhow::Result<()> {
         let rate = wave.sample_rate() as u32;
         let samples = wave.samples().to_vec();
         let (audio_tx, audio_rx) = mpsc::channel();
+        let control = Arc::new(audio::Control::switchable(mode));
         audio::spawn_pipeline(
             Some(&out),
             rate,
@@ -48,10 +51,14 @@ fn main() -> anyhow::Result<()> {
             setup,
             engine,
             sink,
-            Arc::default(),
+            control.clone(),
         )?;
         thread::spawn(move || {
-            for block in samples.chunks(rate as usize / 50) {
+            let half = samples.len() / 2;
+            for (i, block) in samples.chunks(rate as usize / 50).enumerate() {
+                if switch && i * (rate as usize / 50) >= half {
+                    control.switch(Mode::Meeting);
+                }
                 let _ = audio_tx.send(block.to_vec());
                 if live {
                     thread::sleep(Duration::from_millis(20));
@@ -78,6 +85,10 @@ fn main() -> anyhow::Result<()> {
             }
             Event::Background { text, at } => {
                 eprintln!("[{:5.1?}] ◌ ao fundo, {at:.1}s: {text}", started.elapsed())
+            }
+            Event::Restarted => {
+                eprintln!("[{:5.1?}] ouvindo de novo em outro modo", started.elapsed());
+                blocks.clear();
             }
             Event::Conversation(text) => {
                 eprintln!("[{:5.1?}] falas separadas por pessoa", started.elapsed());
