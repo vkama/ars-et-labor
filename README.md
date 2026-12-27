@@ -241,4 +241,4 @@ cargo run --release -p ars-core --example transcribe -- conversa.wav --meeting
 
 ## Licença
 
-[CC BY-NC 4.0](LICENSE): pode usar, compartilhar e adaptar, com crédito e sem fins comerciais. As bibliotecas e os modelos de fala, baixados à parte, seguem as próprias licenças.
+[PolyForm Noncommercial 1.0.0](LICENSE): pode usar, compartilhar e adaptar de graça para fins não comerciais, como uso pessoal e estudo. O uso comercial não é permitido. Quem repassar o app deve incluir a licença e a linha de crédito do [NOTICE](NOTICE). As bibliotecas e os modelos de fala, baixados à parte, seguem as próprias licenças.
