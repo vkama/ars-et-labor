@@ -90,11 +90,12 @@ Falar de alguém ("o Carlos não veio") não conta. Na dúvida, fica "Pessoa 1",
 
 O app lembra de quem fala, entre um projeto e outro. Em **Vozes**, na barra lateral, dá para ouvir um trecho de cada voz, dar um nome e ver num grafo os projetos em que ela aparece e quem mais fala neles.
 
-- **Voz sem nome em dois ou mais projetos:** o app avisa e pergunta quem é.
+- **Voz nova numa conversa:** o projeto mostra uma voz sem nome por vez, começando por quem mais falou. Ouça um trecho e dê um nome, ou escolha alguém conhecido; os mais parecidos vêm primeiro. O nome vai para a base de vozes e para o texto. "Pular" deixa sem nome e não pergunta de novo naquele projeto.
+- **Voz sem nome em dois ou mais projetos:** a mesma pergunta aparece, inclusive em ditados.
 - **Voz conhecida numa conversa nova:** o projeto mostra "Pessoa 2 parece ser Ana". O texto só muda se você confirmar, na transcrição e na versão lapidada, e as versões anteriores ficam guardadas.
 - **Ditado:** as falas não são separadas, então o app só mostra quem reconheceu.
 - **Erros:** "Não é esta voz" separa uma aparição. Dar a uma voz o nome de outra junta as duas.
-- **Gravações antigas:** "Procurar nas gravações antigas" reconhece quem fala nelas, sem mudar os textos. Para trocar nomes nesses textos, use ↻ antes.
+- **Gravações antigas:** o botão "Procurar em … gravações antigas" só aparece enquanto houver projetos sem nenhuma voz guardada. Ele reconhece quem fala nelas, sem mudar os textos. Para trocar nomes nesses textos, use ↻ antes.
 - **Privacidade:** uma impressão vocal identifica uma pessoa. Ela e um trecho de até 8 segundos ficam só neste computador, fora da pasta dos projetos (no Windows, em `%LOCALAPPDATA%\ars-et-labor\vozes`). "Esquecer" apaga os dois, e a memória pode ser desligada em Configurações. Apagar a pasta de um projeto não apaga as vozes dele.
 
 ## Idioma

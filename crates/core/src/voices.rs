@@ -131,7 +131,20 @@ pub struct Voice {
     pub appearances: Vec<Appearance>,
 }
 
+impl Appearance {
+    /// Vale perguntar de quem é a voz `voice`, desta aparição: ela não tem nome, tem falas
+    /// separadas no texto ou já apareceu em outro projeto, e a pessoa não dispensou a pergunta.
+    pub fn is_unknown(&self, voice: &Voice) -> bool {
+        voice.name.is_none() && !self.settled && (self.label.is_some() || voice.is_recurring())
+    }
+}
+
 impl Voice {
+    /// Quanto a voz se parece com a de uma aparição, de −1 a 1.
+    pub fn resembles(&self, appearance: &Appearance) -> f32 {
+        self.likeness(&appearance.embedding)
+    }
+
     pub fn title(&self) -> String {
         let unnamed = || format!("Voz {}", self.id);
         self.name.clone().unwrap_or_else(unnamed)
@@ -496,6 +509,12 @@ mod tests {
         let twice = voices.iter().find(|v| v.is_recurring()).unwrap();
         assert_eq!(twice.projects().len(), 2);
         assert_eq!(twice.outdated().count(), 0, "sem nome, nada a trocar");
+        let (new, again) = (&voices[0], &twice.appearances[0]);
+        assert!(new.appearances[0].is_unknown(new) && again.is_unknown(twice));
+        assert!(twice.resembles(again) > new.resembles(again));
+        library.settle(again.id).unwrap();
+        let settled = &library.voices().unwrap()[1];
+        assert!(!settled.appearances[0].is_unknown(settled));
         assert!(library.sample(twice.appearances[0].id).exists());
 
         assert!(library.name(twice.id, " Pessoa 3").is_err());
@@ -504,6 +523,7 @@ mod tests {
         assert_eq!(ana.title(), "Ana Lima");
         let pending: Vec<_> = ana.outdated().collect();
         assert_eq!(pending.len(), 2);
+        assert!(!pending[0].is_unknown(&ana));
         library.relabel(pending[0].id, "Ana Lima").unwrap();
         library.settle(pending[1].id).unwrap();
         assert_eq!(library.voices().unwrap()[1].outdated().count(), 0);

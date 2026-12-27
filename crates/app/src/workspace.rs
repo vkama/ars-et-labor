@@ -492,6 +492,7 @@ impl Workspace {
         self.editor
             .update(cx, |editor, cx| editor.set_value(text, window, cx));
         self.sync_listening(window, cx);
+        self.ask_about_voices(window, cx);
         cx.notify();
     }
 

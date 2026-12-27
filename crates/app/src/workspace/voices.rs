@@ -14,6 +14,9 @@ pub(super) struct Voices {
     stamp: Option<SystemTime>,
     selected: Option<u32>,
     name: Entity<InputState>,
+    /// Aparição sem nome sobre a qual o projeto aberto pergunta, e a resposta sendo escrita.
+    asking: Option<u32>,
+    answer: Entity<InputState>,
     playing: Option<(u32, Playback)>,
     /// Quantos projetos já foram ouvidos, e o total.
     scanning: Option<(usize, usize)>,
@@ -27,12 +30,25 @@ const MAX_NODES: usize = 8;
 
 impl Voices {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let answer = cx.new(|cx| InputState::new(window, cx).placeholder("Quem é?"));
+        cx.subscribe_in(
+            &answer,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.answer_typed(window, cx);
+                }
+            },
+        )
+        .detach();
         Self {
             library: Library::open().ok(),
             all: Vec::new(),
             stamp: None,
             selected: None,
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Nome desta pessoa")),
+            asking: None,
+            answer,
             playing: None,
             scanning: None,
         }
@@ -126,6 +142,66 @@ impl Workspace {
         if let Some(kept) = self.change_voices(cx, |library| library.name(voice, &name)) {
             self.select_voice(kept, window, cx);
         }
+    }
+
+    /// Vozes sem nome do projeto, de quem mais falou para quem menos falou.
+    fn unknown(&self, project: &str) -> Vec<(&Voice, &Appearance)> {
+        let all = self.voices.all.iter();
+        let all = all.flat_map(|voice| voice.appearances.iter().map(move |a| (voice, a)));
+        let mut unknown: Vec<_> = all
+            .filter(|(voice, a)| a.project == project && a.is_unknown(voice))
+            .collect();
+        unknown.sort_by(|a, b| b.1.seconds.total_cmp(&a.1.seconds));
+        unknown
+    }
+
+    /// Passa para a próxima voz sem nome do projeto aberto, já com o nome que a conversa revelou.
+    pub(super) fn ask_about_voices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.current.as_ref().map(Project::id);
+        let next = project.and_then(|project| {
+            let (voice, appearance) = self.unknown(&project).into_iter().next()?;
+            Some((
+                appearance.id,
+                voice.suggested_name().unwrap_or_default().to_owned(),
+            ))
+        });
+        let id = next.as_ref().map(|(id, _)| *id);
+        if id == self.voices.asking {
+            return; // não apaga o que está sendo escrito
+        }
+        self.voices.asking = id;
+        let name = next.map(|(_, name)| name).unwrap_or_default();
+        self.voices
+            .answer
+            .update(cx, |input, cx| input.set_value(name, window, cx));
+        cx.notify();
+    }
+
+    fn answer_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.voices.answer.read(cx).value().to_string();
+        self.answer(&name, window, cx);
+    }
+
+    /// Diz de quem é a voz em questão: guarda o nome, ou a junta à voz que já o tem, e troca a
+    /// marcação neste projeto.
+    fn answer(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let asked = self.voices.asking.and_then(|id| self.voices.find(id));
+        let Some((voice, id)) = asked.map(|(voice, a)| (voice.id, a.id)) else {
+            return;
+        };
+        self.notice = None;
+        self.voices.playing = None;
+        if self
+            .change_voices(cx, |library| library.name(voice, name))
+            .is_none()
+        {
+            return;
+        }
+        let outdated = |(voice, _): (&Voice, &Appearance)| voice.outdated().any(|a| a.id == id);
+        if self.voices.find(id).is_some_and(outdated) {
+            self.update_texts(&[id], window, cx);
+        }
+        self.ask_about_voices(window, cx);
     }
 
     fn title_of(&self, project: &str) -> String {
@@ -266,6 +342,12 @@ impl Workspace {
         self.notice = None;
         let total = projects.len();
         let how = self.settings.recognition;
+        let before = self
+            .voices
+            .all
+            .iter()
+            .map(|v| v.appearances.len())
+            .sum::<usize>();
         self.voices.scanning = Some((0, total));
         cx.spawn(async move |this, cx| {
             let mut failed = None;
@@ -289,8 +371,20 @@ impl Workspace {
             }
             let _ = this.update(cx, |this, cx| {
                 this.voices.scanning = None;
-                this.notice =
-                    failed.map(|error| format!("Uma gravação não pôde ser ouvida: {error:#}"));
+                let after = this
+                    .voices
+                    .all
+                    .iter()
+                    .map(|v| v.appearances.len())
+                    .sum::<usize>();
+                this.notice = Some(match (failed, after.saturating_sub(before)) {
+                    (Some(error), _) => format!("Uma gravação não pôde ser ouvida: {error:#}"),
+                    (None, 0) => "Nenhuma voz falou o bastante para ser reconhecida: são precisos \
+                                  3 segundos."
+                        .into(),
+                    (None, 1) => "Pronto: encontrei uma voz.".into(),
+                    (None, n) => format!("Pronto: encontrei {n} vozes nessas gravações."),
+                });
                 cx.notify();
             });
         })
@@ -299,6 +393,159 @@ impl Workspace {
     }
 
     // --- Desenho ----------------------------------------------------------------------------
+
+    fn render_play(&self, appearance: u32, cx: &mut Context<Self>) -> Button {
+        let current = self.voices.playing.as_ref();
+        let playing = current.is_some_and(|(playing, _)| *playing == appearance);
+        Button::new(("play", appearance))
+            .ghost()
+            .small()
+            .icon(if playing {
+                gpui_kit::assets::IconName::Square
+            } else {
+                gpui_kit::assets::IconName::Play
+            })
+            .tooltip(if playing { "Parar" } else { "Ouvir esta voz" })
+            .on_click(cx.listener(move |this, _, _, cx| this.play(appearance, cx)))
+    }
+
+    /// Pergunta de quem é uma voz sem nome, uma por vez, e resolve ali mesmo.
+    fn render_question(
+        &self,
+        project: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let theme = cx.theme().clone();
+        let unknown = self.unknown(project);
+        let (voice, appearance) = *unknown
+            .iter()
+            .find(|(_, a)| Some(a.id) == self.voices.asking)?;
+        let (voice_id, id) = (voice.id, appearance.id);
+        let who = match &appearance.label {
+            Some(label) => format!("{label} · {:.0} s de fala", appearance.seconds),
+            None => "Quem fala aqui".into(),
+        };
+        let about = match voice.projects().len() {
+            1 => "Voz nova".to_owned(),
+            n => format!("Voz sem nome, em {n} projetos"),
+        };
+        let more = match unknown.len() - 1 {
+            0 => None,
+            1 => Some("Depois desta, falta mais uma voz.".to_owned()),
+            n => Some(format!("Depois desta, faltam mais {n} vozes.")),
+        };
+        // As mais parecidas primeiro.
+        let mut known: Vec<_> = self
+            .voices
+            .all
+            .iter()
+            .filter_map(|v| Some((v.resembles(appearance), v.name.clone()?)))
+            .collect();
+        known.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let known: Vec<String> = known.into_iter().map(|(_, name)| name).collect();
+        let workspace = cx.entity().downgrade();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(theme.radius)
+                .bg(theme.muted)
+                .text_sm()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(self.render_play(id, cx))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(about))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme.muted_foreground)
+                                .child(who),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("open-voice")
+                                .ghost()
+                                .xsmall()
+                                .label("Abrir em Vozes")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_voices(Some(voice_id), window, cx)
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(px(200.)).child(Input::new(&self.voices.answer)))
+                        .child(
+                            Button::new("answer")
+                                .primary()
+                                .small()
+                                .label("Dar este nome")
+                                .tooltip("Guarda a voz e troca a marcação no texto (Enter)")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.answer_typed(window, cx)
+                                    }),
+                                ),
+                        )
+                        .when(!known.is_empty(), |d| {
+                            d.child(
+                                Button::new("known")
+                                    .ghost()
+                                    .small()
+                                    .label("É alguém conhecido")
+                                    .dropdown_caret(true)
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::BottomLeft,
+                                        move |menu, _, _| {
+                                            known.iter().cloned().fold(menu, |menu, name| {
+                                                let workspace = workspace.clone();
+                                                menu.item(
+                                                    PopupMenuItem::new(name.clone()).on_click(
+                                                        move |_, window, cx| {
+                                                            let _ =
+                                                                workspace.update(cx, |this, cx| {
+                                                                    this.answer(&name, window, cx)
+                                                                });
+                                                        },
+                                                    ),
+                                                )
+                                            })
+                                        },
+                                    ),
+                            )
+                        })
+                        .child(
+                            Button::new("skip")
+                                .ghost()
+                                .small()
+                                .label("Pular")
+                                .tooltip("Deixa sem nome e não pergunta de novo neste projeto")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.voices.playing = None;
+                                    this.change_voices(cx, |l| l.settle(id));
+                                    this.ask_about_voices(window, cx);
+                                })),
+                        ),
+                )
+                .children(more.map(|more| {
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(more)
+                })),
+        )
+    }
 
     /// Quem o app reconheceu no projeto aberto, com o que dá para fazer a respeito.
     pub(super) fn render_recognized(
@@ -329,6 +576,7 @@ impl Workspace {
                     let label = appearance.label.clone().unwrap_or_default();
                     rows.push(
                         row()
+                            .child(self.render_play(appearance_id, cx))
                             .child(format!("{label} parece ser {}.", voice.title()))
                             .child(
                                 Button::new(("rename", appearance_id))
@@ -353,27 +601,9 @@ impl Workspace {
                                     .ghost()
                                     .xsmall()
                                     .label("Não é esta pessoa")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.change_voices(cx, |l| l.separate(appearance_id));
-                                    })),
-                            ),
-                    );
-                } else if voice.is_recurring() {
-                    let who = appearance.label.clone().unwrap_or("Quem fala aqui".into());
-                    let voice_id = voice.id;
-                    rows.push(
-                        row()
-                            .child(format!(
-                                "{who} já apareceu em {} projetos.",
-                                voice.projects().len()
-                            ))
-                            .child(
-                                Button::new(("who", appearance_id))
-                                    .primary()
-                                    .xsmall()
-                                    .label("Dizer quem é")
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_voices(Some(voice_id), window, cx)
+                                        this.change_voices(cx, |l| l.separate(appearance_id));
+                                        this.ask_about_voices(window, cx);
                                     })),
                             ),
                     );
@@ -382,6 +612,7 @@ impl Workspace {
                 }
             }
         }
+        let question = self.render_question(&id, cx);
         names.dedup();
         div()
             .flex()
@@ -396,6 +627,7 @@ impl Workspace {
                 )
             })
             .children(rows)
+            .children(question)
     }
 
     pub(super) fn render_voices(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -404,7 +636,8 @@ impl Workspace {
         let can_scan = self.engine.is_some() && self.settings.remember_voices;
         let scan = match self.voices.scanning {
             Some((done, total)) => Some(format!("Ouvindo {} de {total}…", done + 1)),
-            None if unheard > 0 => Some("Procurar nas gravações antigas".into()),
+            None if unheard == 1 => Some("Procurar em 1 gravação antiga".into()),
+            None if unheard > 1 => Some(format!("Procurar em {unheard} gravações antigas")),
             None => None,
         };
         let list = self.voices.all.iter().map(|voice| {
@@ -459,12 +692,26 @@ impl Workspace {
                             .child("Vozes"),
                     )
                     .child(div().flex_1())
+                    .when(scan.is_none() && !self.projects.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("Todas as gravações já foram ouvidas"),
+                        )
+                    })
                     .children(scan.map(|label| {
                         Button::new("scan")
                             .ghost()
                             .small()
                             .label(label)
-                            .tooltip("Reconhece quem fala, sem mudar os textos")
+                            .tooltip(if !self.settings.remember_voices {
+                                "A memória de vozes está desligada em Configurações"
+                            } else if self.engine.is_none() {
+                                "O modelo de fala ainda está carregando"
+                            } else {
+                                "Reconhece quem fala, sem mudar os textos"
+                            })
                             .loading(self.voices.scanning.is_some())
                             .disabled(!can_scan)
                             .on_click(cx.listener(|this, _, _, cx| this.scan(cx)))
@@ -519,8 +766,6 @@ impl Workspace {
         let several = voice.appearances.len() > 1;
         let appearances = voice.appearances.iter().map(|appearance| {
             let appearance_id = appearance.id;
-            let current = self.voices.playing.as_ref();
-            let playing = current.is_some_and(|(playing, _)| *playing == appearance_id);
             let label = match &appearance.label {
                 Some(label) => format!("como \"{label}\" · {:.0} s", appearance.seconds),
                 None => format!("{:.0} s", appearance.seconds),
@@ -530,18 +775,7 @@ impl Workspace {
                 .items_center()
                 .gap_2()
                 .text_sm()
-                .child(
-                    Button::new(("play", appearance_id))
-                        .ghost()
-                        .small()
-                        .icon(if playing {
-                            gpui_kit::assets::IconName::Square
-                        } else {
-                            gpui_kit::assets::IconName::Play
-                        })
-                        .tooltip(if playing { "Parar" } else { "Ouvir" })
-                        .on_click(cx.listener(move |this, _, _, cx| this.play(appearance_id, cx))),
-                )
+                .child(self.render_play(appearance_id, cx))
                 .child(
                     div()
                         .min_w_0()
