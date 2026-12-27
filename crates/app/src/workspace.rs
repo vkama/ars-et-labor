@@ -9,7 +9,7 @@ use ars_core::{
     project::{self, Project, Stage},
     speech::Engine,
 };
-use ars_mcp::{Client, Link};
+use ars_mcp::{Client, Kind, Link, Live};
 use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -129,6 +129,8 @@ pub struct Workspace {
     mcp_clients: Vec<Client>,
     /// Cadastrando o app no Claude e no ChatGPT.
     mcp_connecting: bool,
+    /// Enquanto existir, os servidores MCP sabem que a janela está aberta.
+    _mcp_window: Option<std::fs::File>,
     notice: Option<String>,
     sidebar_open: bool,
     focus: FocusHandle,
@@ -182,13 +184,16 @@ impl Workspace {
             mcp_on: false,
             mcp_clients: Vec::new(),
             mcp_connecting: false,
+            _mcp_window: None,
             notice,
             sidebar_open: true,
             focus,
             _subscriptions: vec![edited, quitting, activated],
         };
+        let held = Link::open().and_then(|link| link.hold_window());
+        this._mcp_window = this.report(held.context("o MCP não vai funcionar"), cx);
         this.load_engine(cx);
-        this.watch_mcp(cx);
+        this.watch_mcp(window, cx);
         this
     }
 
@@ -307,10 +312,16 @@ impl Workspace {
 
     /// Mostra o que mudou em disco enquanto a janela estava em segundo plano.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync(project::list(&self.root), window, cx);
+    }
+
+    /// `projects` é o que está em disco agora.
+    fn sync(&mut self, projects: Vec<Project>, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_live() {
             return;
         }
-        self.projects = project::list(&self.root);
+        self.projects = projects;
+        cx.notify(); // as abas dependem dos arquivos, não só da lista
         if let Some(dir) = self.current.as_ref().map(|p| p.dir())
             && let Some(project) = self.projects.iter().find(|p| p.dir() == dir).cloned()
         {
@@ -318,11 +329,11 @@ impl Workspace {
                 .read(self.stage)
                 .is_ok_and(|text| text != self.on_disk);
             self.current = Some(project.clone());
-            if changed && !self.unsaved {
+            // Durante uma transcrição de fora, a página mostra o texto dela, não o editor.
+            if changed && !self.unsaved && self.watching().is_none() {
                 self.show(Some(project), self.stage, window, cx);
             }
         }
-        cx.notify();
     }
 
     fn report<T>(&mut self, result: anyhow::Result<T>, cx: &mut Context<Self>) -> Option<T> {
@@ -369,7 +380,9 @@ impl Workspace {
             return;
         }
         self.notice = None;
-        let stage = if project.has(Stage::Polished) {
+        let id = project.id();
+        let transcribing = self.remote(&id).is_some_and(|(_, l)| is_speech(l.kind));
+        let stage = if project.has(Stage::Polished) && !transcribing {
             Stage::Polished
         } else {
             Stage::Transcript
@@ -410,7 +423,7 @@ impl Workspace {
 
     /// `label` é o que acabou de ser escolhido.
     fn set_setup(&mut self, setup: Setup, label: &str, cx: &mut Context<Self>) {
-        if self.is_live() || setup == self.setup() {
+        if self.is_busy() || setup == self.setup() {
             return;
         }
         self.notice = None;
@@ -436,6 +449,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.watching().is_some() {
+            return;
+        }
         match std::mem::replace(&mut self.phase, Phase::Finishing) {
             Phase::Recording { recording, .. } => recording.stop(),
             Phase::Ready => {
@@ -519,7 +535,8 @@ impl Workspace {
     /// Só com a revisão pronta: sem ela, o resultado poderia ser pior que o atual.
     fn can_reprocess(&self) -> bool {
         matches!(self.phase, Phase::Ready)
-            && self.polishing.is_none()
+            && self.watching().is_none()
+            && !self.is_polishing()
             && self.engine.as_ref().is_some_and(|e| e.can_review())
             && self
                 .current
@@ -558,7 +575,7 @@ impl Workspace {
 
     /// Escolhe arquivos de áudio para incorporar ao projeto aberto, ou a um novo.
     fn choose_import(&mut self, _: &Import, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_live() {
+        if self.is_busy() {
             return;
         }
         let chosen = cx.prompt_for_paths(PathPromptOptions {
@@ -581,7 +598,7 @@ impl Workspace {
     }
 
     fn import(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_live() || paths.is_empty() {
+        if self.is_busy() || paths.is_empty() {
             return;
         }
         if !matches!(self.phase, Phase::Ready) || self.reviewer_pending {
@@ -787,8 +804,8 @@ impl Workspace {
     // --- LLM --------------------------------------------------------------------------------
 
     fn can_polish(&self, cx: &App) -> bool {
-        self.polishing.is_none()
-            && !self.is_live()
+        !self.is_polishing()
+            && !self.is_busy()
             && self.current.as_ref().is_some_and(|project| {
                 if self.stage == Stage::Transcript {
                     !self.editor.read(cx).value().trim().is_empty()
@@ -846,31 +863,149 @@ impl Workspace {
 
     // --- MCP --------------------------------------------------------------------------------
 
-    /// Acompanha o botão e as conexões, que mudam fora deste processo.
-    fn watch_mcp(&mut self, cx: &mut Context<Self>) {
+    /// Acompanha o botão, as conexões e o que elas fazem, que mudam fora deste processo.
+    fn watch_mcp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(link) = Link::open() else {
             return;
         };
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            const LIST_EVERY: Duration = Duration::from_secs(1);
+            let mut listed: Option<Instant> = None;
             loop {
+                let Ok((root, before, had)) = this.read_with(cx, |this, _| {
+                    let had = this.mcp_clients.clone();
+                    (this.root.clone(), this.projects.clone(), had)
+                }) else {
+                    break;
+                };
                 let link = link.clone();
-                let (on, clients) = cx
-                    .background_spawn(async move { (link.is_on(), link.clients()) })
+                let due = listed.is_none_or(|at| at.elapsed() >= LIST_EVERY);
+                let (on, clients, projects) = cx
+                    .background_spawn(async move {
+                        let clients = link.clients();
+                        // Sem ninguém conectado, basta olhar o disco quando a janela ganha foco.
+                        let connected = !(clients.is_empty() && had.is_empty());
+                        let list = connected && (due || jobs(&clients) != jobs(&had));
+                        let projects = list.then(|| project::list(&root));
+                        (link.is_on(), clients, projects)
+                    })
                     .await;
-                let updated = this.update(cx, |this, cx| {
-                    if (this.mcp_on, &this.mcp_clients) != (on, &clients) {
-                        this.mcp_on = on;
-                        this.mcp_clients = clients;
-                        cx.notify();
-                    }
+                if projects.is_some() {
+                    listed = Some(Instant::now());
+                }
+                let working = clients.iter().any(|c| c.live.is_some());
+                let updated = this.update_in(cx, |this, window, cx| {
+                    // Se a lista mudou por aqui enquanto o disco era lido, fica para a próxima.
+                    let projects = projects.filter(|_| this.projects == before);
+                    this.on_mcp(on, clients, projects, window, cx);
                 });
                 if updated.is_err() {
                     break;
                 }
-                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let pause = if working { 200 } else { 1000 };
+                cx.background_executor()
+                    .timer(Duration::from_millis(pause))
+                    .await;
             }
         })
         .detach();
+    }
+
+    /// Mostra o que os clientes MCP fazem, abrindo o projeto em que um trabalho começa.
+    fn on_mcp(
+        &mut self,
+        on: bool,
+        clients: Vec<Client>,
+        projects: Option<Vec<Project>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let old = std::mem::replace(&mut self.mcp_clients, clients);
+        if self.mcp_on != on || old != self.mcp_clients {
+            self.mcp_on = on;
+            cx.notify();
+        }
+        if let Some(projects) = projects {
+            self.sync(projects, window, cx);
+        }
+        if self.is_live() {
+            return;
+        }
+        let (before, now) = (jobs(&old), jobs(&self.mcp_clients));
+        let current = self.current.as_ref().map(Project::id);
+
+        // Terminou no projeto aberto: mostra o resultado que ficou em disco.
+        let ended = before
+            .iter()
+            .find(|job| Some(&job.0) == current.as_ref() && !now.contains(job));
+        if let Some((id, speech)) = ended {
+            let stage = match speech {
+                true => Stage::Transcript,
+                false => Stage::Polished,
+            };
+            match project::find(&self.root, id) {
+                Some(project) if project.has(stage) => self.show(Some(project), stage, window, cx),
+                Some(project) => self.show(Some(project), Stage::Transcript, window, cx),
+                // Uma importação cancelada remove o projeto que só existia para ela.
+                None => self.show(None, Stage::Transcript, window, cx),
+            }
+        }
+
+        if let Some((id, speech)) = now.iter().find(|job| !before.contains(job)) {
+            // Não tira a pessoa de outro texto que ela esteja escrevendo.
+            let writing = window.is_window_active()
+                && self.current.is_some()
+                && self.editor.focus_handle(cx).is_focused(window);
+            let is_open = self.current.as_ref().is_some_and(|p| p.id() == *id);
+            let follow = if is_open { *speech } else { !writing };
+            if follow && let Some(project) = project::find(&self.root, id) {
+                self.notice = None;
+                self.show(Some(project), Stage::Transcript, window, cx);
+            }
+        }
+
+        let text = |clients: &[Client], id: &str| {
+            let live = clients.iter().filter_map(|c| c.live.as_ref());
+            live.filter(|l| l.project == id)
+                .map(|l| l.text.len() + l.partial.len())
+                .next()
+        };
+        if let Some(id) = self.current.as_ref().map(Project::id)
+            && text(&old, &id) != text(&self.mcp_clients, &id)
+        {
+            self.live_scroll.scroll_to_bottom();
+        }
+    }
+
+    /// O que um cliente MCP está fazendo neste projeto.
+    fn remote(&self, id: &str) -> Option<(&Client, &Live)> {
+        self.mcp_clients.iter().find_map(|client| {
+            let live = client.live.as_ref().filter(|live| live.project == id)?;
+            Some((client, live))
+        })
+    }
+
+    /// Transcrição que um cliente MCP faz no projeto aberto: aparece ao vivo, só para leitura.
+    fn watching(&self) -> Option<(&Client, &Live)> {
+        if self.is_live() {
+            return None;
+        }
+        self.remote(&self.current.as_ref()?.id())
+            .filter(|(_, live)| is_speech(live.kind))
+    }
+
+    /// O projeto aberto está sendo transcrito, por aqui ou por um cliente MCP.
+    fn is_busy(&self) -> bool {
+        self.is_live() || self.watching().is_some()
+    }
+
+    /// Há uma lapidação daqui, ou de um cliente MCP no projeto aberto.
+    fn is_polishing(&self) -> bool {
+        let id = self.current.as_ref().map(Project::id);
+        self.polishing.is_some()
+            || id
+                .and_then(|id| self.remote(&id))
+                .is_some_and(|(_, live)| live.kind == Kind::Polishing)
     }
 
     /// Ligar também cadastra o app no Claude e no ChatGPT: um clique basta.
@@ -963,16 +1098,20 @@ impl Workspace {
             .text_xs()
             .text_color(theme.muted_foreground)
             .child(
-                Switch::new("mcp")
-                    .small()
-                    .label("MCP")
-                    .checked(self.mcp_on)
-                    .tooltip(if self.mcp_on {
-                        "Desligar: o Claude e o ChatGPT deixam de usar o app"
-                    } else {
-                        "Ligar: o Claude e o ChatGPT passam a poder usar o app"
-                    })
-                    .on_change(cx.listener(|this, on: &bool, _, cx| this.set_mcp(*on, cx))),
+                // A barra de título arrasta a janela, e o Windows engoliria o soltar do botão
+                // esquerdo. `occlude` tira o interruptor dessa área.
+                div().occlude().child(
+                    Switch::new("mcp")
+                        .small()
+                        .label("MCP")
+                        .checked(self.mcp_on)
+                        .tooltip(if self.mcp_on {
+                            "Desligar: o Claude e o ChatGPT deixam de usar o app"
+                        } else {
+                            "Ligar: o Claude e o ChatGPT passam a poder usar o app"
+                        })
+                        .on_change(cx.listener(|this, on: &bool, _, cx| this.set_mcp(*on, cx))),
+                ),
             )
             .children(status.map(|status| {
                 div()
@@ -1034,6 +1173,13 @@ impl Workspace {
                     .children(self.projects.iter().enumerate().map(|(i, project)| {
                         let selected = open_dir.as_deref() == Some(project.dir());
                         let target = project.clone();
+                        let remote = self.remote(&project.id());
+                        let subtitle = match remote {
+                            Some((client, live)) => {
+                                format!("{}: {}", client.name, live.kind.label())
+                            }
+                            None => project.subtitle(),
+                        };
                         div()
                             .id(("project", i))
                             .flex_none()
@@ -1047,8 +1193,13 @@ impl Workspace {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(project.subtitle()),
+                                    .truncate()
+                                    .text_color(if remote.is_some() {
+                                        theme.primary
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(subtitle),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open(target.clone(), window, cx)
@@ -1072,7 +1223,7 @@ impl Workspace {
 
     /// Título, etapas e ações do projeto aberto.
     fn render_header(&self, project: &Project, cx: &mut Context<Self>) -> impl IntoElement {
-        let live = self.is_live();
+        let live = self.is_busy();
         div()
             .flex()
             .flex_col()
@@ -1185,14 +1336,26 @@ impl Workspace {
                 .into_any_element();
         };
 
-        let body = if self.is_live() {
-            let live_text = self.live.text();
+        let watching = self.watching().map(|(_, live)| live);
+        let body = if self.is_busy() {
+            let (live_text, live_partial) = match watching {
+                Some(live) => (live.text.clone(), &live.partial),
+                None => (self.live.text(), &self.live_partial),
+            };
+            let waiting = match (watching.map(|live| live.kind), &self.phase) {
+                (Some(Kind::Importing), _) => "Ouvindo o áudio…",
+                (Some(Kind::Reprocessing), _) => "Ouvindo a gravação de novo…",
+                (Some(_), _) => "Ouvindo…",
+                (None, Phase::Reprocessing(redo)) if redo.import.is_some() => "Ouvindo o áudio…",
+                (None, Phase::Reprocessing(_)) => "Ouvindo a gravação de novo…",
+                _ => "Ouvindo…",
+            };
             let mut paragraphs: Vec<&str> = live_text.split("\n\n").collect();
             let last = paragraphs.pop().unwrap_or_default();
-            let partial = if last.is_empty() || self.live_partial.is_empty() {
-                self.live_partial.clone()
+            let partial = if last.is_empty() || live_partial.is_empty() {
+                live_partial.clone()
             } else {
-                format!(" {}", self.live_partial)
+                format!(" {live_partial}")
             };
             let empty = last.is_empty() && partial.is_empty();
             let range = last.len()..last.len() + partial.len();
@@ -1215,13 +1378,7 @@ impl Workspace {
                 .child(if empty {
                     div()
                         .text_color(theme.muted_foreground)
-                        .child(match self.phase {
-                            Phase::Reprocessing(Redo {
-                                import: Some(_), ..
-                            }) => "Ouvindo o áudio…",
-                            Phase::Reprocessing(_) => "Ouvindo a gravação de novo…",
-                            _ => "Ouvindo…",
-                        })
+                        .child(waiting)
                         .into_any_element()
                 } else {
                     div()
@@ -1268,14 +1425,26 @@ impl Workspace {
     }
 
     fn render_wave(&self, cx: &App) -> impl IntoElement {
-        let recording = matches!(self.phase, Phase::Recording { .. });
+        let watching = self.watching().map(|(_, live)| live);
+        let recording = match watching {
+            Some(live) => live.kind == Kind::Recording,
+            None => matches!(self.phase, Phase::Recording { .. }),
+        };
+        let levels: Vec<f32> = match watching {
+            Some(live) => {
+                let missing = BARS.saturating_sub(live.levels.len());
+                let levels = live.levels.iter().copied();
+                std::iter::repeat_n(0.0, missing).chain(levels).collect()
+            }
+            None => self.levels.iter().copied().collect(),
+        };
         let color = if recording {
             theme::recording()
         } else {
             cx.theme().border
         };
         div().flex().items_center().gap(px(2.)).h(px(32.)).children(
-            self.levels.iter().enumerate().map(|(i, level)| {
+            levels.into_iter().enumerate().map(|(i, level)| {
                 // Mais apagado à esquerda: o som "escorre" para o passado.
                 let age = 0.25 + 0.75 * i as f32 / BARS as f32;
                 div()
@@ -1288,7 +1457,7 @@ impl Workspace {
     }
 
     fn render_modes(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let live = self.is_live();
+        let live = self.is_busy();
         let setup = self.setup();
         div()
             .flex()
@@ -1323,7 +1492,7 @@ impl Workspace {
             .small()
             .label(current.label())
             .tooltip("Idioma predominante da fala");
-        if self.is_live() {
+        if self.is_busy() {
             return button.disabled(true).into_any_element();
         }
         let workspace = cx.entity().downgrade();
@@ -1391,12 +1560,29 @@ impl Workspace {
                 format!("{doing} {:.0}%", redo.done * 100.)
             }
         };
+        // O microfone é do cliente MCP; daqui, dá para acompanhar.
+        let (tooltip, enabled, recording, status) = match self.watching() {
+            None => (SharedString::from(tooltip), enabled, recording, status),
+            Some((client, live)) => (
+                format!("{}: {}", client.name, live.kind.label()).into(),
+                false,
+                live.kind == Kind::Recording,
+                match live.kind {
+                    Kind::Recording => {
+                        format!("{:02}:{:02}", live.seconds / 60, live.seconds % 60)
+                    }
+                    Kind::Importing => format!("Importando {:.0}%", live.done * 100.),
+                    Kind::Reprocessing => format!("Refazendo {:.0}%", live.done * 100.),
+                    Kind::Finishing | Kind::Polishing => "Revisando…".into(),
+                },
+            ),
+        };
         let button_color = if recording {
             theme::recording()
         } else {
             theme.primary
         };
-        let working = self.polishing.is_some();
+        let working = self.is_polishing();
 
         div()
             .flex_none()
@@ -1476,7 +1662,7 @@ impl Workspace {
                             .text_color(theme.muted_foreground)
                             .child(status),
                     )
-                    .when(!self.is_live(), |dock| {
+                    .when(!self.is_busy(), |dock| {
                         dock.child(
                             Button::new("import")
                                 .ghost()
@@ -1495,7 +1681,7 @@ impl Workspace {
                                 })),
                         )
                     })
-                    .when(self.current.is_some() && !self.is_live(), |dock| {
+                    .when(self.current.is_some() && !self.is_busy(), |dock| {
                         dock.child(div().w(px(1.)).h_6().bg(theme.border))
                             .child(
                                 Button::new("provider")
@@ -1570,6 +1756,19 @@ impl Render for Workspace {
                     ),
             )
     }
+}
+
+/// Mexe na transcrição, ao contrário de lapidar.
+fn is_speech(kind: Kind) -> bool {
+    kind != Kind::Polishing
+}
+
+/// Trabalhos em andamento: o projeto e se é uma transcrição. Parar de gravar e revisar são o
+/// mesmo trabalho.
+fn jobs(clients: &[Client]) -> Vec<(String, bool)> {
+    let live = clients.iter().filter_map(|client| client.live.as_ref());
+    live.map(|live| (live.project.clone(), is_speech(live.kind)))
+        .collect()
 }
 
 /// O que dizer depois de ligar o MCP.

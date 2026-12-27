@@ -8,7 +8,7 @@
 mod link;
 mod session;
 
-pub use link::{Client, Link};
+pub use link::{Client, Kind, Link, Live};
 
 use anyhow::{Result, anyhow};
 use ars_core::{
@@ -57,6 +57,8 @@ const WAIT: Duration = Duration::from_secs(45);
 
 /// Uma leitura dura um instante; o app mostra "em uso" por este tempo, para dar para ver.
 const SHOW_USE: Duration = Duration::from_secs(3);
+
+const CLOSED: &str = "o Ars et Labor está fechado. Abra o app e reconecte o MCP";
 
 const OFF: &str = "o MCP está desligado. Peça para a pessoa ligar o botão \"MCP\" no topo da janela \
 do Ars et Labor e tente de novo; não é preciso reconectar";
@@ -248,38 +250,52 @@ impl Server {
     fn client(&self) -> Client {
         let usage = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
         let in_use = usage.last.is_some_and(|at| at.elapsed() < SHOW_USE);
+        let live = self.session.live();
+        let doing = match &live {
+            Some(live) => Some(live.kind.label()),
+            None if self.session.is_preparing() => Some("preparando o modelo de fala"),
+            None => in_use.then_some("em uso"),
+        };
         Client {
             name: usage.client.clone().unwrap_or("Um aplicativo".into()),
-            doing: self
-                .session
-                .activity()
-                .or(in_use.then_some("em uso"))
-                .map(str::to_owned),
+            doing: doing.map(str::to_owned),
+            live,
         }
     }
 
     /// Conta ao app quem está conectado e obedece ao botão de lá, enquanto o processo viver.
-    fn keep_linked(self) {
+    /// Chama `window_closed` uma vez, quando a janela do app fecha.
+    fn keep_linked(self, window_closed: impl FnOnce() + Send + 'static) {
         thread::spawn(move || {
             let mut announced: Option<(Client, Instant)> = None;
             let mut was_on = false;
+            let mut window_closed = Some(window_closed);
             loop {
+                if window_closed.is_some()
+                    && !self.link.has_window()
+                    && let Some(notify) = window_closed.take()
+                {
+                    notify();
+                }
                 let on = self.link.is_on();
-                if on {
-                    let client = self.client();
+                if was_on && !on {
+                    let _ = self.session.request_stop();
+                }
+                let client = self.client();
+                let working = client.live.is_some();
+                // Desligado, ainda conta o que falta terminar, como salvar uma gravação.
+                if on || working {
                     let current = announced
                         .as_ref()
                         .is_some_and(|(last, at)| *last == client && at.elapsed() < link::BEAT);
                     if !current && self.link.announce(&client).is_ok() {
                         announced = Some((client, Instant::now()));
                     }
-                } else if was_on {
-                    let _ = self.session.request_stop();
+                } else if announced.take().is_some() {
                     self.link.leave();
-                    announced = None;
                 }
                 was_on = on;
-                thread::sleep(Duration::from_millis(500));
+                thread::sleep(Duration::from_millis(if working { 200 } else { 500 }));
             }
         });
     }
@@ -289,7 +305,7 @@ impl Server {
         &self,
         work: impl FnOnce(&Arc<Session>) -> Result<String> + Send + 'static,
     ) -> Result<String, String> {
-        if !self.link.is_on() {
+        if !self.link.is_available() {
             return Err(OFF.into());
         }
         let session = self.session.clone();
@@ -365,7 +381,7 @@ impl Server {
         let link = self.link.clone();
         self.run(move |s| {
             s.record(projeto.as_deref(), asked(modo, idioma), WAIT, || {
-                context.ct.is_cancelled() || !link.is_on()
+                context.ct.is_cancelled() || !link.is_available()
             })
         })
         .await
@@ -398,7 +414,7 @@ impl Server {
                 &arquivos,
                 asked(modo, idioma),
                 WAIT,
-                || context.ct.is_cancelled() || !link.is_on(),
+                || context.ct.is_cancelled() || !link.is_available(),
             )
         })
         .await
@@ -519,22 +535,28 @@ impl ServerHandler for Server {
     }
 }
 
-/// Atende um cliente até ele sair.
+/// Atende um cliente até ele sair ou a janela do app fechar.
 #[tokio::main]
 pub async fn serve() -> Result<()> {
     let session = Arc::new(Session::new(project::default_root()?));
     let link = Link::open()?;
+    if !link.has_window() {
+        return Err(anyhow!(CLOSED));
+    }
     let server = Server {
         session: session.clone(),
         link: link.clone(),
         usage: Arc::default(),
     };
     let service = server.clone().serve(rmcp::transport::stdio()).await?;
-    server.keep_linked();
+    let stop = service.cancellation_token();
+    server.keep_linked(move || stop.cancel());
     let ended = service.waiting().await;
-    // O cliente saiu: fecha o microfone e termina de salvar o que já foi dito.
+    // Fecha o microfone e termina de salvar o que já foi dito.
     tokio::task::spawn_blocking(move || session.close()).await?;
     link.leave();
     ended?;
-    Ok(())
+    // Se foi a janela que fechou, o stdin do cliente continua aberto, e a leitura dele prenderia
+    // o processo.
+    std::process::exit(0)
 }

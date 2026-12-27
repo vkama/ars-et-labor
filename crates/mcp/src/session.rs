@@ -1,5 +1,6 @@
 //! O que o app faz pela interface, em chamadas. Uma gravação (ou transcrição refeita) por vez.
 
+use crate::link::{Kind, LEVELS, Live};
 use anyhow::{Context, Result, anyhow, bail};
 use ars_core::{
     Event, Language, Mode, Setup, Sink,
@@ -11,6 +12,7 @@ use ars_core::{
     speech::Engine,
 };
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
@@ -75,6 +77,7 @@ struct Speech {
     job: Job,
     draft: Draft,
     partial: String,
+    levels: VecDeque<f32>,
     saved: Instant,
     error: Option<String>,
 }
@@ -455,20 +458,48 @@ impl Session {
         self.speech_outcome(limit)
     }
 
-    /// O que está em andamento, em uma ou duas palavras, para a janela do app.
-    pub fn activity(&self) -> Option<&'static str> {
+    /// Alguém pediu para gravar, importar ou refazer, e o modelo de fala ainda está carregando.
+    pub fn is_preparing(&self) -> bool {
+        matches!(self.lock().live_model, Model::Loading(_))
+    }
+
+    /// O que está em andamento, para a janela do app.
+    pub fn live(&self) -> Option<Live> {
         let state = self.lock();
-        match &state.speech {
-            Some(speech) => Some(match &speech.job {
-                Job::Recording { .. } => "gravando",
-                Job::Finishing => "revisando",
-                Job::Redo {
-                    import: Some(_), ..
-                } => "importando áudio",
-                Job::Redo { .. } => "refazendo a transcrição",
-            }),
-            None => state.polishing.as_ref().map(|_| "lapidando"),
-        }
+        let Some(speech) = &state.speech else {
+            return state.polishing.clone().map(|project| Live {
+                project,
+                kind: Kind::Polishing,
+                text: String::new(),
+                partial: String::new(),
+                levels: Vec::new(),
+                seconds: 0,
+                done: 0.0,
+            });
+        };
+        let (kind, seconds, done) = match &speech.job {
+            Job::Recording { started, .. } => (Kind::Recording, started.elapsed().as_secs(), 0.0),
+            Job::Finishing => (Kind::Finishing, 0, 0.0),
+            Job::Redo {
+                import: Some(_),
+                done,
+                ..
+            } => (Kind::Importing, 0, *done),
+            Job::Redo { done, .. } => (Kind::Reprocessing, 0, *done),
+        };
+        Some(Live {
+            project: speech.project.id(),
+            kind,
+            text: speech.draft.text(),
+            partial: speech.partial.clone(),
+            // Só uma gravação tem volume que faça sentido na tela.
+            levels: match kind {
+                Kind::Recording => speech.levels.iter().copied().collect(),
+                _ => Vec::new(),
+            },
+            seconds,
+            done,
+        })
     }
 
     /// Fecha o microfone, salvando o que foi dito, ou cancela o que estiver sendo refeito.
@@ -515,6 +546,7 @@ impl Session {
             job,
             draft: Draft::new(base),
             partial: String::new(),
+            levels: VecDeque::new(),
             saved: Instant::now(),
             error: None,
         });
@@ -710,7 +742,13 @@ impl Speech {
 
     fn on_event(&mut self, event: Event) {
         match event {
-            Event::Level(_) | Event::Done { .. } => {}
+            Event::Done { .. } => {}
+            Event::Level(level) => {
+                if self.levels.len() == LEVELS {
+                    self.levels.pop_front();
+                }
+                self.levels.push_back(level);
+            }
             Event::Partial(text) => {
                 self.partial = text;
                 // Um bloco pode durar bastante; não deixa muita fala só na memória.
@@ -860,6 +898,7 @@ mod tests {
             job,
             draft: Draft::new(project.read(Stage::Transcript).unwrap()),
             partial: String::new(),
+            levels: VecDeque::new(),
             saved: Instant::now(),
             error: None,
         }
@@ -901,8 +940,13 @@ mod tests {
         });
         assert_eq!(project.read(Stage::Transcript).unwrap(), "Pinte de azul.");
 
+        assert!(session.live().is_none());
+        speech.on_event(Event::Partial("e".into()));
         session.lock().speech = Some(speech);
         let id = project.id();
+        let live = session.live().unwrap();
+        assert_eq!((&live.project, live.kind), (&id, Kind::Finishing));
+        assert_eq!((&*live.text, &*live.partial), ("Pinte de azul.", "e"));
         assert!(session.write(&id, Stage::Transcript, "x").is_err());
         assert!(
             session

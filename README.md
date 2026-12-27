@@ -95,8 +95,9 @@ Com ele, o Claude e o ChatGPT usam o app por você. Clique em **MCP**, no topo d
 
 - **Ligar** já cadastra o app no Claude Code e no Codex, no Windows e no WSL. Se um deles estiver aberto, comece uma conversa nova. Se você mudar o app de pasta, desligue e ligue de novo.
 - **Ao lado do botão** aparece quem está conectado e o que está fazendo: "Claude Code: gravando".
+- **Ao vivo:** quando um cliente começa a gravar, importar, refazer ou lapidar, a janela abre aquele projeto e mostra o texto chegando, o volume e o progresso. Se você estiver escrevendo em outro projeto, ela não sai dele, e a lista mostra onde o cliente está trabalhando. Para interromper pela janela, desligue o MCP.
 - **Desligar** vale na hora: uma gravação em andamento para e é salva, uma importação ou transcrição sendo refeita é cancelada, e as ferramentas passam a responder que o MCP está desligado. O cadastro fica, então ligar de novo não exige reconectar.
-- **Com o app fechado**, continua valendo a última posição do botão.
+- **Fechar o app** encerra o servidor e libera a memória dos modelos, mesmo com o cliente aberto. O que foi gravado é salvo antes, uma lapidação termina, e uma importação ou transcrição sendo refeita é cancelada. Ao abrir o app de novo, a posição do botão é a última, mas o cliente precisa reconectar: `/mcp` no Claude Code, ou uma conversa nova.
 
 Outros clientes MCP podem usar o mesmo executável, por stdio, com o argumento `mcp`.
 
@@ -116,7 +117,7 @@ Outros clientes MCP podem usar o mesmo executável, por stdio, com o argumento `
 - **Tarefas longas:** cada chamada responde em até uns 45 segundos. O que não terminou continua em segundo plano, e `estado` acompanha.
 - **Microfone:** `gravar` abre o microfone de verdade. Deixe essa ferramenta pedindo confirmação no seu cliente. Se o cliente fechar, a gravação para e é salva; se ele matar o processo, o áudio gravado até ali fica na pasta.
 - **Privacidade:** o que uma ferramenta devolve, inclusive a transcrição, vai para a LLM do cliente que a chamou.
-- **Junto com o app:** os dois usam as mesmas pastas, e o app mostra as mudanças quando a janela volta ao foco. Cada um carrega os próprios modelos na memória. Evite gravar ou refazer o mesmo projeto nos dois ao mesmo tempo.
+- **Junto com o app:** os dois usam as mesmas pastas, e o app mostra as mudanças em cerca de um segundo enquanto houver um cliente conectado, ou quando a janela volta ao foco. Cada um carrega os próprios modelos na memória. Evite gravar ou refazer o mesmo projeto nos dois ao mesmo tempo.
 
 ## Código
 
