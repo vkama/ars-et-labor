@@ -5,7 +5,7 @@ mod updates;
 mod voices;
 mod youtube;
 
-use crate::theme;
+use crate::{diagrams::Diagrams, theme};
 use anyhow::Context as _;
 use ars_core::{
     Event, Language, Mode, Setup,
@@ -127,6 +127,7 @@ enum Page {
     Voices,
     /// O que mudou nas versões do app.
     News,
+    Diagrams,
     Settings,
 }
 
@@ -206,6 +207,8 @@ pub struct Workspace {
     listening: listening::Listening,
     cutting: cutting::Cutting,
     link: youtube::LinkField,
+    /// Criada na primeira visita, e mantida enquanto o app estiver aberto.
+    diagrams: Option<Entity<Diagrams>>,
     /// Quem falou na gravação em andamento; só é guardado se ela terminar bem.
     heard: Vec<Heard>,
     /// Pasta do projeto sendo lapidado; o usuário pode abrir outro enquanto espera.
@@ -286,6 +289,7 @@ impl Workspace {
             listening: listening::Listening::new(window, cx),
             cutting: cutting::Cutting::new(window, cx),
             link: youtube::LinkField::new(window, cx),
+            diagrams: None,
             heard: Vec::new(),
             polishing: None,
             mcp_on: false,
@@ -1463,6 +1467,23 @@ impl Workspace {
                             })),
                     )
                     .child(
+                        Button::new("diagrams")
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .icon(gpui_kit::assets::IconName::Zap)
+                            .label("Diagramas")
+                            .selected(self.page == Page::Diagrams)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.diagrams.is_none() {
+                                    let view = cx.new(|cx| Diagrams::new(Vec::new(), None, cx));
+                                    this.diagrams = Some(view);
+                                }
+                                this.page = Page::Diagrams;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Button::new("settings")
                             .ghost()
                             .small()
@@ -2148,6 +2169,7 @@ impl Render for Workspace {
                                 }
                                 Page::Voices => d.child(self.render_voices(cx)),
                                 Page::News => d.child(self.render_news(cx)),
+                                Page::Diagrams => d.children(self.diagrams.clone()),
                                 Page::Settings => d.child(self.render_settings(cx)),
                             }),
                     ),

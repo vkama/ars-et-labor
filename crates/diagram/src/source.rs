@@ -272,7 +272,7 @@ fn read_csv(path: &Path) -> Result<Grid> {
     };
     let text = text.trim_start_matches('\u{feff}');
     let first = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
-    let delimiter = [b';', b'\t', b',']
+    let delimiter = (*b";\t,")
         .into_iter()
         .max_by_key(|&d| (first.bytes().filter(|&b| b == d).count(), d == b';'))
         .unwrap_or(b';');

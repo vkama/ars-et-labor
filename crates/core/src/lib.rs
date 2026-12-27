@@ -23,6 +23,11 @@ pub mod update;
 pub mod voices;
 pub mod youtube;
 
+/// A data de hoje, como se escreve no Brasil.
+pub fn today() -> String {
+    chrono::Local::now().format("%d/%m/%Y").to_string()
+}
+
 /// O que acontece durante uma gravação, na ordem em que acontece.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {

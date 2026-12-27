@@ -383,6 +383,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "ars-core",
+ "ars-diagram",
  "ars-mcp",
  "async-channel",
  "embed-resource",

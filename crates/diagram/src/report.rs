@@ -77,7 +77,7 @@ impl Report {
         let differences = sheet::compare(&report.single_line, &pages.iter().collect::<Vec<_>>());
         let text = "O unifilar mostra exatamente a lista de ligações".to_owned();
         report.results.checks.push(Check::new("Quadro", text, differences.is_empty()));
-        report.sheets = report.draw(None, date);
+        report.sheets = report.draw(&|_| None, date);
         report
     }
 
@@ -102,9 +102,8 @@ impl Report {
         }
     }
 
-    /// Todas as folhas. `live` troca os contatos de um dos circuitos pelo estado simulado.
-    pub fn draw(&self, live: Option<(Subject, &State)>, date: &str) -> Vec<Sheet> {
-        let state = |subject| live.filter(|(other, _)| *other == subject).map(|(_, state)| state);
+    /// Todas as folhas, com os contatos no estado que `state` der para cada circuito.
+    pub fn draw<'a>(&self, state: &dyn Fn(Subject) -> Option<&'a State>, date: &str) -> Vec<Sheet> {
         let mut sheets = single_line::draw(&self.panel, &self.results, &self.single_line, state(Subject::SingleLine));
         for (i, starter) in self.starters.iter().enumerate() {
             let page = sheets.len() + 1;
@@ -188,7 +187,7 @@ impl Report {
         flow.gap(4.);
         flow.heading("Contas, com a célula de onde veio cada dado");
         for c in &self.results.calculations {
-            flow.need(10.5);
+            flow.need(6.);
             let s = flow.sheet();
             let y = s.1;
             s.0.text(P(14., y), 2.5, Align::Left, Tone::Ink, format!("{} · {}", c.subject, c.title));
@@ -197,7 +196,7 @@ impl Report {
             s.0.text(P(285., y), 2.5, Align::Right, Tone::Ink, format!("= {}", c.result));
             let inputs: Vec<_> = c.inputs.iter().map(|(name, value, origin)| format!("{name} = {value} ({origin})")).collect();
             s.0.text(P(62., y + 3.8), 2., Align::Left, Tone::Soft, inputs.join(" · "));
-            flow.gap(9.2);
+            flow.gap(8.5);
         }
         flow.gap(4.);
         flow.heading("Conferências");
@@ -216,6 +215,12 @@ impl Report {
             let (s, y) = flow.sheet();
             s.text(P(14., y), 2.5, Align::Left, Tone::Ink, *assumption);
             flow.gap(4.8);
+        }
+        let count = flow.sheets.len();
+        if count > 1 {
+            for (i, sheet) in flow.sheets.iter_mut().enumerate() {
+                sheet.title = format!("Memória de cálculo ({} de {count})", i + 1);
+            }
         }
         flow.sheets
     }
