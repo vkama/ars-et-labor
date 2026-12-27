@@ -121,6 +121,17 @@ fn ensure_archive(
     Ok(target)
 }
 
+fn hex(hash: Sha256) -> String {
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A soma de um arquivo já no disco.
+pub(crate) fn sha256_of(path: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut File::open(path)?, &mut hash)?;
+    Ok(hex(hash))
+}
+
 pub(crate) fn download(url: &str, sha256: &str, to: &Path, progress: impl Fn(f32)) -> Result<()> {
     let name = url.rsplit('/').next().unwrap_or(url);
     let response = ureq::get(url)
@@ -148,8 +159,7 @@ pub(crate) fn download(url: &str, sha256: &str, to: &Path, progress: impl Fn(f32
         }
     }
     file.flush()?;
-    let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if actual != sha256 {
+    if hex(hash) != sha256 {
         bail!("o arquivo {name} chegou diferente do esperado; tente de novo");
     }
     Ok(())

@@ -19,6 +19,7 @@ pub mod settings;
 pub mod speakers;
 pub mod speech;
 pub mod timing;
+pub mod update;
 pub mod voices;
 pub mod youtube;
 

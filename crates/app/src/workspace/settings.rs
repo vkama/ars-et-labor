@@ -151,8 +151,7 @@ impl Workspace {
     }
 
     fn use_folder(&mut self, folder: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let remote = self.mcp_clients.iter().any(|c| c.live.is_some());
-        if self.is_live() || self.polishing.is_some() || remote || self.voices.is_scanning() {
+        if self.is_working() {
             self.notice =
                 Some("Espere o trabalho em andamento terminar para trocar a pasta.".into());
             cx.notify();
@@ -516,7 +515,28 @@ impl Workspace {
                             }),
                     ),
             )
-            .child(section().child(title("Tema")).child(appearance));
+            .child(section().child(title("Tema")).child(appearance))
+            .child(
+                section()
+                    .child(title("Atualizações"))
+                    .child(about(
+                        "O app procura versões novas no GitHub e as baixa. Só instala quando você clicar.",
+                    ))
+                    .child(
+                        div().child(
+                            switch(
+                                "check-updates",
+                                "Procurar e baixar sozinho",
+                                self.settings.check_updates,
+                            )
+                            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                let on = *on;
+                                this.edit_settings(cx, |s| s.check_updates = on)
+                            })),
+                        ),
+                    )
+                    .child(self.render_update_status(cx)),
+            );
         div()
             .id("settings")
             .flex_1()

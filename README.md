@@ -2,7 +2,7 @@
 
 App de desktop em que todo projeto começa com uma fala. Você grava, o texto aparece ao vivo, e uma LLM lapida o ditado: "pinta de azul... não, melhor, amarelo claro" vira "pinte de amarelo claro".
 
-A transcrição roda inteira no computador. Só **Lapidar** envia algo para fora: o texto da transcrição, para a LLM escolhida.
+A transcrição roda inteira no computador. Do que você fala, só **Lapidar** envia algo para fora: o texto da transcrição, para a LLM escolhida.
 
 ## Princípios
 
@@ -15,7 +15,8 @@ A transcrição roda inteira no computador. Só **Lapidar** envia algo para fora
 
 No Windows 10 (2004 ou mais novo) ou 11, de 64 bits, baixe o instalador na página de [versões](https://github.com/vkama/ars-et-labor/releases). Ele instala só para o seu usuário, sem pedir administrador. Como não tem assinatura digital, o Windows pode mostrar um aviso antes de abrir.
 
-- **Atualizar:** instale a versão nova por cima. Antes, feche o app e os clientes MCP que o estiverem usando.
+- **Atualizar:** o app procura versões novas no GitHub ao abrir e a cada 6 horas, e as baixa em segundo plano. Quando uma está pronta, aparece **Atualizar para…** no topo da janela: um clique fecha o app, instala e abre de novo, já mostrando o que mudou. Nada é instalado sem o clique, e a busca não envia dados seus. Para desligá-la, procurar na hora ou rever as novidades, vá em Configurações.
+- **Quem tem a 0.1.0:** ela ainda não se atualiza sozinha. Feche o app e os clientes MCP que o estiverem usando e instale a versão nova por cima, só desta vez.
 - **MCP:** se você já usava o app em outra pasta, desligue e ligue o MCP de novo, para os clientes acharem o programa instalado.
 - **Desinstalar:** os projetos, as configurações, as vozes e os modelos ficam no computador.
 
@@ -151,6 +152,7 @@ Além das contas das LLMs, descritas a seguir:
 - **Vozes:** ligar ou desligar a memória, e o quanto o app arrisca ao reconhecer.
 - **Pasta dos projetos:** trocar não move nada; os projetos de antes voltam a aparecer se você voltar para a pasta.
 - **Tema:** do sistema, claro ou escuro.
+- **Atualizações:** procurar e baixar versões novas sozinho, ligado de fábrica.
 
 Tudo fica em `config.json`, na pasta de dados do app (no Windows, `%LOCALAPPDATA%\ars-et-labor`), exceto as chaves de API. Se esse arquivo ficar ilegível, o app guarda uma cópia em `config-ilegivel.json` antes de sobrescrevê-lo.
 
@@ -217,7 +219,26 @@ Com `--meeting`, usa o modo reunião:
 cargo run --release -p ars-core --example transcribe -- conversa.wav --meeting
 ```
 
+## Publicar uma versão
+
+No Windows, pelo WSL ou pelo Git Bash, com o [GitHub CLI](https://cli.github.com) logado e o [Inno Setup](https://jrsoftware.org/isinfo.php), na branch `main` e sem nada por commitar:
+
+```
+installer/release.sh minor
+```
+
+Use `patch` para correções, `minor` para recursos novos ou um número, como `1.0.0`. O script:
+
+1. compara com a tag anterior e pede ao Claude Code um rascunho das novidades, a partir dos commits e do que mudou neste README; sem ele, ou com `--sem-ia`, usa os títulos dos commits;
+2. mostra o rascunho para você usar, editar ou refazer;
+3. grava a versão nova e o `CHANGELOG.md`, que vai dentro do app, roda os testes e gera o instalador;
+4. depois da sua confirmação, faz o commit e a tag, envia os dois e publica a versão com o instalador. A partir daí, os apps instalados a encontram.
+
+Com `--ensaio`, para antes do passo 4 e desfaz o 3. Se o envio falhar no meio, `--continuar` o retoma.
+
 ## Decisões
+
+- **Atualização:** o instalador baixado só é usado se a soma SHA-256 bater com a que o GitHub calculou. Isso protege contra um download corrompido ou trocado no caminho, não contra alguém que controle a conta do GitHub; para isso, faltaria assinar o executável. Só a cópia instalada se atualiza: um executável compilado à mão mostra o link da página.
 
 - **Fala, em dois passos:** o Parakeet TDT 0.6B v3 mostra o texto ao vivo, e o Cohere Transcribe 2B (03-2026) revisa cada bloco de até uns 30 segundos em segundo plano. Os dois rodam na CPU, via sherpa-onnx, em int8. Em 20 frases do FLEURS pt-BR com ruído (5 dB), o erro por palavra foi de 8,5% no Parakeet e 7,2% no Cohere.
 - **Contexto:** os modelos erram muito mais em trechos curtos, por isso a unidade de transcrição é o bloco, não a frase.

@@ -84,6 +84,8 @@ pub struct Settings {
     /// Clientes MCP podem gravar.
     pub mcp_microphone: bool,
     pub appearance: Appearance,
+    /// Procura e baixa versões novas sozinho. Instalar depende sempre de um clique.
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -107,6 +109,7 @@ impl Default for Settings {
             polish_on_stop: false,
             mcp_microphone: true,
             appearance: Appearance::default(),
+            check_updates: true,
         }
     }
 }
@@ -197,6 +200,7 @@ mod tests {
         let old = Settings::load_from(&path).unwrap();
         assert_eq!(old.language, Language::English);
         assert!(old.remember_voices && old.mcp_microphone && !old.polish_on_stop);
+        assert!(old.check_updates);
         fs::write(&path, "{").unwrap();
         assert!(Settings::load_from(&path).is_err());
 

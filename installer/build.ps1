@@ -1,16 +1,25 @@
 ﻿# Compila o app e gera o instalador em target/installer. Requer o Inno Setup 7 ou 6.
+# Com -Test, roda antes os testes, na mesma pasta de compilação.
+param([switch]$Test)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $out = Join-Path $root 'target\installer'
 New-Item -ItemType Directory -Force $out | Out-Null
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { $env:Path += ";$env:USERPROFILE\.cargo\bin" }
 
 $iscc = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, "$env:LOCALAPPDATA\Programs") |
     ForEach-Object { "$_\Inno Setup 7\ISCC.exe", "$_\Inno Setup 6\ISCC.exe" } |
     Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $iscc) { $iscc = (Get-Command ISCC -ErrorAction SilentlyContinue).Source }
 if (-not $iscc) { throw 'Inno Setup não encontrado: winget install JRSoftware.InnoSetup.7' }
 
 Push-Location $root
 try {
+    if ($Test) {
+        cargo test --workspace --release --locked --target-dir "$out\cargo"
+        if ($LASTEXITCODE) { throw 'os testes falharam' }
+    }
+
     # Pasta própria: o executável de target/release pode estar aberto.
     cargo build --release --locked --target-dir "$out\cargo"
     if ($LASTEXITCODE) { throw 'cargo build falhou' }

@@ -1,6 +1,7 @@
 mod cutting;
 mod listening;
 mod settings;
+mod updates;
 mod voices;
 mod youtube;
 
@@ -124,6 +125,8 @@ pub fn bind_keys(cx: &mut App) {
 enum Page {
     Projects,
     Voices,
+    /// O que mudou nas versões do app.
+    News,
     Settings,
 }
 
@@ -188,6 +191,7 @@ pub struct Workspace {
     accounts: settings::Accounts,
     preferences: settings::Preferences,
     voices: voices::Voices,
+    updates: updates::Updates,
     listening: listening::Listening,
     cutting: cutting::Cutting,
     link: youtube::LinkField,
@@ -236,10 +240,13 @@ impl Workspace {
             Ok(settings) => (settings, notice),
             Err(error) => (Settings::default(), Some(format!("{error:#}"))),
         };
+        let notice = notice.or_else(updates::Updates::failure);
+        let projects = project::list(&root);
+        let updates = updates::Updates::new(projects.is_empty());
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut this = Self {
-            projects: project::list(&root),
+            projects,
             root,
             current: None,
             stage: Stage::Transcript,
@@ -257,7 +264,8 @@ impl Workspace {
             levels: VecDeque::from(vec![0.0; BARS]),
             reviewer: None,
             reviewer_pending: false,
-            page: Page::Projects,
+            page: updates.first_page(),
+            updates,
             accounts: settings::Accounts::new(window, cx),
             preferences: settings::Preferences::new(&settings, window, cx),
             settings,
@@ -281,6 +289,7 @@ impl Workspace {
         this.reload_voices(cx);
         this.load_engine(cx);
         this.watch_mcp(window, cx);
+        this.watch_updates(cx);
         this
     }
 
@@ -364,6 +373,14 @@ impl Workspace {
             self.phase,
             Phase::Recording { .. } | Phase::Finishing | Phase::Reprocessing(_)
         )
+    }
+
+    /// Há algo em andamento, por aqui ou por um cliente MCP, que não pode ser interrompido.
+    fn is_working(&self) -> bool {
+        self.is_live()
+            || self.polishing.is_some()
+            || self.voices.is_scanning()
+            || self.mcp_clients.iter().any(|c| c.live.is_some())
     }
 
     // --- Salvamento -------------------------------------------------------------------------
@@ -1210,7 +1227,8 @@ impl Workspace {
                         .text_color(cx.theme().muted_foreground)
                         .child("Ars et Labor"),
                 )
-                .child(self.render_mcp(cx)),
+                .child(self.render_mcp(cx))
+                .children(self.render_update(cx)),
         )
     }
 
@@ -1993,6 +2011,7 @@ impl Render for Workspace {
                                     d.child(self.render_page(cx)).child(self.render_dock(cx))
                                 }
                                 Page::Voices => d.child(self.render_voices(cx)),
+                                Page::News => d.child(self.render_news(cx)),
                                 Page::Settings => d.child(self.render_settings(cx)),
                             }),
                     ),
