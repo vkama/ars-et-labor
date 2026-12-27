@@ -1,3 +1,6 @@
+mod settings;
+mod voices;
+
 use crate::theme;
 use anyhow::Context as _;
 use ars_core::{
@@ -7,7 +10,9 @@ use ars_core::{
     llm::{self, Provider},
     models::{self, Progress},
     project::{self, Project, Stage},
+    settings::Settings,
     speech::Engine,
+    voices::Heard,
 };
 use ars_mcp::{Client, Kind, Link, Live};
 use gpui_kit::{
@@ -67,6 +72,13 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Projects,
+    Voices,
+    Settings,
+}
+
 enum Phase {
     /// Preparando o modelo de fala.
     Loading(Option<Progress>),
@@ -121,7 +133,12 @@ pub struct Workspace {
     /// Verdadeiro até a revisão carregar ou falhar.
     reviewer_pending: bool,
 
-    provider: Provider,
+    page: Page,
+    settings: Settings,
+    accounts: settings::Accounts,
+    voices: voices::Voices,
+    /// Quem falou na gravação em andamento; só é guardado se ela terminar bem.
+    heard: Vec<Heard>,
     /// Pasta do projeto sendo lapidado; o usuário pode abrir outro enquanto espera.
     polishing: Option<PathBuf>,
     /// Botão do MCP e quem está conectado; os processos são dos clientes.
@@ -158,6 +175,10 @@ impl Workspace {
             Ok(root) => (root, None),
             Err(error) => (PathBuf::from("Ars et Labor"), Some(error.to_string())),
         };
+        let (settings, notice) = match Settings::load() {
+            Ok(settings) => (settings, notice),
+            Err(error) => (Settings::default(), Some(format!("{error:#}"))),
+        };
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut this = Self {
@@ -165,7 +186,10 @@ impl Workspace {
             root,
             current: None,
             stage: Stage::Transcript,
-            new_setup: Setup::default(),
+            new_setup: Setup {
+                language: settings.language,
+                ..Setup::default()
+            },
             editor,
             unsaved: false,
             on_disk: String::new(),
@@ -179,7 +203,11 @@ impl Workspace {
             levels: VecDeque::from(vec![0.0; BARS]),
             reviewer: None,
             reviewer_pending: false,
-            provider: Provider::Claude,
+            page: Page::Projects,
+            settings,
+            accounts: settings::Accounts::new(window, cx),
+            voices: voices::Voices::new(window, cx),
+            heard: Vec::new(),
             polishing: None,
             mcp_on: false,
             mcp_clients: Vec::new(),
@@ -192,6 +220,7 @@ impl Workspace {
         };
         let held = Link::open().and_then(|link| link.hold_window());
         this._mcp_window = this.report(held.context("o MCP não vai funcionar"), cx);
+        this.reload_voices(cx);
         this.load_engine(cx);
         this.watch_mcp(window, cx);
         this
@@ -321,6 +350,7 @@ impl Workspace {
             return;
         }
         self.projects = projects;
+        self.reload_voices(cx);
         cx.notify(); // as abas dependem dos arquivos, não só da lista
         if let Some(dir) = self.current.as_ref().map(|p| p.dir())
             && let Some(project) = self.projects.iter().find(|p| p.dir() == dir).cloned()
@@ -377,9 +407,19 @@ impl Workspace {
 
     fn open(&mut self, project: Project, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_live() {
+            // Volta de outra tela para a gravação em andamento.
+            if self
+                .current
+                .as_ref()
+                .is_some_and(|p| p.dir() == project.dir())
+            {
+                self.page = Page::Projects;
+                cx.notify();
+            }
             return;
         }
         self.notice = None;
+        self.page = Page::Projects;
         let id = project.id();
         let transcribing = self.remote(&id).is_some_and(|(_, l)| is_speech(l.kind));
         let stage = if project.has(Stage::Polished) && !transcribing {
@@ -393,6 +433,7 @@ impl Workspace {
     fn new_project(&mut self, _: &NewProject, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_live() {
             self.notice = None;
+            self.page = Page::Projects;
             self.show(None, Stage::Transcript, window, cx);
             self.focus.focus(window, cx);
         }
@@ -516,6 +557,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.page = Page::Projects;
+        self.heard.clear();
         self.live = Draft::new(base);
         self.live_partial.clear();
         self.live_scroll.scroll_to_bottom();
@@ -673,6 +716,7 @@ impl Workspace {
         self.update_project(project.dir(), cx, |p| {
             p.commit_import(file, &text, &redo.background, seconds)
         });
+        self.remember_voices(project, false, cx);
         if self.live.is_silent() && self.notice.is_none() {
             self.notice = Some("Não ouvi nenhuma fala. O áudio foi salvo mesmo assim.".into());
         }
@@ -690,6 +734,7 @@ impl Workspace {
                 .replace(Stage::Transcript, &text)
                 .and_then(|_| project.replace(Stage::Background, &redo.background));
             if self.report(saved, cx).is_some() {
+                self.remember_voices(project, true, cx);
                 self.notice =
                     Some("Transcrição refeita. A versão anterior está na pasta do projeto.".into());
             }
@@ -756,6 +801,7 @@ impl Workspace {
                 let text = self.live.text();
                 self.save_live(&project, &text, cx);
             }
+            Event::Voices(heard) => self.heard = heard,
             Event::Error(error) => {
                 self.notice = Some(error);
                 match &mut self.phase {
@@ -782,6 +828,7 @@ impl Workspace {
                     return;
                 }
                 self.update_project(project.dir(), cx, |p| p.add_seconds(seconds));
+                self.remember_voices(&project, false, cx);
                 let text = self.live.text();
                 if !text.is_empty() {
                     self.save_live(&project, &text, cx);
@@ -828,7 +875,7 @@ impl Workspace {
             return;
         };
         let dir = project.dir().to_path_buf();
-        let (provider, mode) = (self.provider, project.mode());
+        let (provider, mode) = (self.settings.provider, project.mode());
         self.notice = None;
         self.polishing = Some(dir.clone());
         let work = cx.background_spawn(async move { llm::polish(provider, mode, &transcript) });
@@ -953,9 +1000,10 @@ impl Workspace {
 
         if let Some((id, speech)) = now.iter().find(|job| !before.contains(job)) {
             // Não tira a pessoa de outro texto que ela esteja escrevendo.
-            let writing = window.is_window_active()
-                && self.current.is_some()
-                && self.editor.focus_handle(cx).is_focused(window);
+            let writing = self.page != Page::Projects
+                || (window.is_window_active()
+                    && self.current.is_some()
+                    && self.editor.focus_handle(cx).is_focused(window));
             let is_open = self.current.as_ref().is_some_and(|p| p.id() == *id);
             let follow = if is_open { *speech } else { !writing };
             if follow && let Some(project) = project::find(&self.root, id) {
@@ -1022,7 +1070,7 @@ impl Workspace {
         }
         self.mcp_connecting = true;
         let work = cx.background_spawn(async move {
-            Provider::ALL.map(|provider| (provider, provider.connect_mcp()))
+            Provider::WITH_CLI.map(|provider| (provider, provider.connect_mcp()))
         });
         cx.spawn(async move |this, cx| {
             let results = work.await;
@@ -1171,7 +1219,8 @@ impl Workspace {
                     .flex_col()
                     .gap_1()
                     .children(self.projects.iter().enumerate().map(|(i, project)| {
-                        let selected = open_dir.as_deref() == Some(project.dir());
+                        let selected = self.page == Page::Projects
+                            && open_dir.as_deref() == Some(project.dir());
                         let target = project.clone();
                         let remote = self.remote(&project.id());
                         let subtitle = match remote {
@@ -1205,6 +1254,38 @@ impl Workspace {
                                 this.open(target.clone(), window, cx)
                             }))
                     })),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .p_3()
+                    .border_t_1()
+                    .border_color(theme.sidebar_border)
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        Button::new("voices")
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .icon(gpui_kit::assets::IconName::Users)
+                            .label("Vozes")
+                            .selected(self.page == Page::Voices)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_voices(None, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("settings")
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .icon(gpui_kit::assets::IconName::Settings)
+                            .label("Configurações")
+                            .selected(self.page == Page::Settings)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                    ),
             )
             .children(self.reviewer.map(|progress| {
                 let label = match progress {
@@ -1420,8 +1501,64 @@ impl Workspace {
             .flex_col()
             .gap_5()
             .child(self.render_header(project, cx))
+            .when(!self.is_busy(), |d| {
+                d.child(self.render_recognized(project, cx))
+            })
             .child(body)
             .into_any_element()
+    }
+
+    fn render_notice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let theme = cx.theme().clone();
+        self.notice.clone().map(|notice| {
+            div()
+                .max_w(PAGE_WIDTH)
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(theme.radius)
+                .bg(theme.muted)
+                .text_sm()
+                .child(div().min_w_0().child(notice))
+                .child(
+                    Button::new("dismiss")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip("Fechar aviso")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.notice = None;
+                            cx.notify();
+                        })),
+                )
+        })
+    }
+
+    fn render_provider(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let current = self.settings.provider;
+        let workspace = cx.entity().downgrade();
+        Button::new("provider")
+            .ghost()
+            .small()
+            .label(current.label())
+            .tooltip("LLM usada para lapidar")
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                Provider::ALL.into_iter().fold(menu, |menu, provider| {
+                    let workspace = workspace.clone();
+                    menu.item(
+                        PopupMenuItem::new(provider.label())
+                            .checked(provider == current)
+                            .on_click(move |_, _, cx| {
+                                let _ = workspace.update(cx, |this, cx| {
+                                    this.edit_settings(cx, |s| s.provider = provider)
+                                });
+                            }),
+                    )
+                })
+            })
     }
 
     fn render_wave(&self, cx: &App) -> impl IntoElement {
@@ -1593,30 +1730,7 @@ impl Workspace {
             .px_4()
             .pt_4()
             .pb_6()
-            .children(self.notice.clone().map(|notice| {
-                div()
-                    .max_w(PAGE_WIDTH)
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded(theme.radius)
-                    .bg(theme.muted)
-                    .text_sm()
-                    .child(div().min_w_0().child(notice))
-                    .child(
-                        Button::new("dismiss")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .tooltip("Fechar aviso")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.notice = None;
-                                cx.notify();
-                            })),
-                    )
-            }))
+            .children(self.render_notice(cx))
             .child(self.render_modes(cx))
             .child(
                 div()
@@ -1683,21 +1797,7 @@ impl Workspace {
                     })
                     .when(self.current.is_some() && !self.is_busy(), |dock| {
                         dock.child(div().w(px(1.)).h_6().bg(theme.border))
-                            .child(
-                                Button::new("provider")
-                                    .ghost()
-                                    .small()
-                                    .label(self.provider.label())
-                                    .tooltip("Trocar entre Claude e ChatGPT")
-                                    .disabled(working)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.provider = match this.provider {
-                                            Provider::Claude => Provider::ChatGpt,
-                                            Provider::ChatGpt => Provider::Claude,
-                                        };
-                                        cx.notify();
-                                    })),
-                            )
+                            .child(self.render_provider(cx))
                             .child(
                                 Button::new("polish")
                                     .primary()
@@ -1751,8 +1851,13 @@ impl Render for Workspace {
                             .h_full()
                             .flex()
                             .flex_col()
-                            .child(self.render_page(cx))
-                            .child(self.render_dock(cx)),
+                            .map(|d| match self.page {
+                                Page::Projects => {
+                                    d.child(self.render_page(cx)).child(self.render_dock(cx))
+                                }
+                                Page::Voices => d.child(self.render_voices(cx)),
+                                Page::Settings => d.child(self.render_settings(cx)),
+                            }),
                     ),
             )
     }

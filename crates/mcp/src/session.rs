@@ -9,7 +9,9 @@ use ars_core::{
     llm::{self, Provider},
     models::{self, Progress},
     project::{self, Project, Stage},
+    settings::Settings,
     speech::Engine,
+    voices::{self, Heard},
 };
 use std::{
     collections::VecDeque,
@@ -78,6 +80,7 @@ struct Speech {
     draft: Draft,
     partial: String,
     levels: VecDeque<f32>,
+    voices: Vec<Heard>,
     saved: Instant,
     error: Option<String>,
 }
@@ -547,6 +550,7 @@ impl Session {
             draft: Draft::new(base),
             partial: String::new(),
             levels: VecDeque::new(),
+            voices: Vec::new(),
             saved: Instant::now(),
             error: None,
         });
@@ -688,7 +692,13 @@ pub struct Asked {
 
 impl Asked {
     fn over(self, project: Option<&Project>) -> Setup {
-        let base = project.map(Project::setup).unwrap_or_default();
+        let base = project.map_or_else(
+            || Setup {
+                mode: Mode::default(),
+                language: Settings::load().unwrap_or_default().language,
+            },
+            Project::setup,
+        );
         Setup {
             mode: self.mode.unwrap_or(base.mode),
             language: self.language.unwrap_or(base.language),
@@ -743,6 +753,7 @@ impl Speech {
     fn on_event(&mut self, event: Event) {
         match event {
             Event::Done { .. } => {}
+            Event::Voices(voices) => self.voices = voices,
             Event::Level(level) => {
                 if self.levels.len() == LEVELS {
                     self.levels.pop_front();
@@ -805,6 +816,14 @@ impl Speech {
         }
     }
 
+    /// Reconhecer vozes é um extra: uma falha aqui não estraga a transcrição.
+    fn remember_voices(&mut self, replace: bool) {
+        let heard = std::mem::take(&mut self.voices);
+        if !heard.is_empty() {
+            let _ = voices::remember(&self.project.id(), heard, &self.draft, replace);
+        }
+    }
+
     fn finish(mut self, seconds: f32) -> Result<String> {
         let text = self.draft.text();
         let id = self.project.id();
@@ -825,6 +844,7 @@ impl Speech {
             self.project
                 .commit_import(file, &text, background, seconds)?;
             self.project.set_setup(self.setup)?;
+            self.remember_voices(false);
             return Ok(if self.draft.is_silent() {
                 format!("Nenhuma fala ouvida. O áudio foi guardado em \"{id}\" mesmo assim.")
             } else {
@@ -850,11 +870,13 @@ impl Speech {
             self.project.replace(Stage::Transcript, &text)?;
             self.project.replace(Stage::Background, background)?;
             self.project.set_setup(self.setup)?;
+            self.remember_voices(true);
             return Ok(format!(
                 "Transcrição refeita em \"{id}\". A versão anterior está na pasta do projeto.\n\n{text}"
             ));
         }
 
+        self.remember_voices(false);
         let counted = self.project.add_seconds(seconds);
         self.note(counted);
         let kept = self.project.set_setup(self.setup);
@@ -899,6 +921,7 @@ mod tests {
             draft: Draft::new(project.read(Stage::Transcript).unwrap()),
             partial: String::new(),
             levels: VecDeque::new(),
+            voices: Vec::new(),
             saved: Instant::now(),
             error: None,
         }
@@ -968,7 +991,7 @@ mod tests {
         let setup = dictation.over(Some(&saved));
         assert_eq!(setup.mode, Mode::Dictation);
         assert_eq!(setup.language, Language::English);
-        assert_eq!(Asked::default().over(None), Setup::default());
+        assert_eq!(Asked::default().over(None).mode, Mode::Dictation);
     }
 
     #[test]

@@ -32,7 +32,24 @@ impl Draft {
 
     /// [`Event::Conversation`](crate::Event::Conversation)
     pub fn replace_all(&mut self, text: String) {
+        let lines = text.split('\n').map(|line| match line.split_once(": ") {
+            Some((label, said)) => format!("{}: {said}", self.label(label)),
+            None => line.to_owned(),
+        });
+        let text = lines.collect::<Vec<_>>().join("\n");
         self.blocks = vec![(text, f32::INFINITY)];
+    }
+
+    /// Marcação de uma pessoa desta gravação no texto inteiro. A numeração continua a que já
+    /// existia, para "Pessoa 1" não ser gente diferente no mesmo projeto.
+    pub fn label(&self, label: &str) -> String {
+        let number = |label: &str| label.strip_prefix("Pessoa ")?.parse::<u32>().ok();
+        let labels = self.base.lines().filter_map(|l| l.split_once(": "));
+        let last = labels.filter_map(|(label, _)| number(label)).max();
+        match number(label) {
+            Some(n) => format!("Pessoa {}", n + last.unwrap_or(0)),
+            None => label.to_owned(),
+        }
     }
 
     /// Verdadeiro se nada foi dito nesta gravação.
@@ -83,6 +100,10 @@ mod tests {
         draft.replace_all("Pessoa 1: Oi.".into());
         assert_eq!(draft.text(), "Antes.\n\nPessoa 1: Oi.");
         assert!(!draft.is_silent());
+
+        let mut more = Draft::new("Pessoa 1: Oi.\n\nPessoa 2: Olá.".into());
+        more.replace_all("Pessoa 1: E aí?\n\nAna: Tudo.".into());
+        assert!(more.text().ends_with("Pessoa 3: E aí?\n\nAna: Tudo."));
 
         let mut background = String::new();
         append_background(&mut background, "vizinho", 65.4);

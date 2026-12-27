@@ -55,11 +55,24 @@ Ao parar uma reunião, cada pessoa recebe um nome se a conversa o revelar:
 - **Alguém se apresenta:** "meu nome é Patrícia", "aqui é o Ricardo".
 - **Alguém é chamado e responde:** depois de "João, você terminou?", quem fala em seguida deve ser o João. Um chamado basta se a voz combinar com o nome; se o tom não permitir dizer, são precisos dois.
 
+A numeração continua a do texto que já existe no projeto, então "Pessoa 1" é sempre a mesma pessoa nele.
+
 Falar de alguém ("o Carlos não veio") não conta. Na dúvida, fica "Pessoa 1", porque um nome errado é pior que nenhum. As regras são para o português. O tom da voz é só um indício, usado para conferir nomes, e não aparece no texto nem é salvo.
+
+### Vozes
+
+O app lembra de quem fala, entre um projeto e outro. Em **Vozes**, na barra lateral, dá para ouvir um trecho de cada voz, dar um nome e ver num grafo os projetos em que ela aparece e quem mais fala neles.
+
+- **Voz sem nome em dois ou mais projetos:** o app avisa e pergunta quem é.
+- **Voz conhecida numa reunião nova:** o projeto mostra "Pessoa 2 parece ser Ana". O texto só muda se você confirmar, na transcrição e na versão lapidada, e as versões anteriores ficam guardadas.
+- **Ditado:** as falas não são separadas, então o app só mostra quem reconheceu.
+- **Erros:** "Não é esta voz" separa uma aparição. Dar a uma voz o nome de outra junta as duas.
+- **Gravações antigas:** "Procurar nas gravações antigas" reconhece quem fala nelas, sem mudar os textos. Para trocar nomes nesses textos, use ↻ antes.
+- **Privacidade:** uma impressão vocal identifica uma pessoa. Ela e um trecho de até 8 segundos ficam só neste computador, fora da pasta dos projetos (no Windows, em `%LOCALAPPDATA%\ars-et-labor\vozes`). "Esquecer" apaga os dois, e a memória pode ser desligada em Configurações. Apagar a pasta de um projeto não apaga as vozes dele.
 
 ## Idioma
 
-Ao lado do modo, escolha o idioma predominante da fala: português (o padrão), inglês, espanhol, francês, alemão ou italiano. Ele fica salvo em cada projeto e vale para gravar, importar e ↻. Termos soltos de outro idioma, como "deploy", continuam no texto.
+Ao lado do modo, escolha o idioma predominante da fala: português, inglês, espanhol, francês, alemão ou italiano. O padrão dos projetos novos fica em Configurações. Ele fica salvo em cada projeto e vale para gravar, importar e ↻. Termos soltos de outro idioma, como "deploy", continuam no texto.
 
 O modelo ao vivo não aceita um idioma e às vezes muda sozinho para o inglês. Quando isso acontece, o de revisão assume a prévia, que passa a atualizar mais devagar até a próxima pausa. Enquanto o modelo de revisão não carrega, essa correção não existe; depois, use ↻.
 
@@ -87,7 +100,16 @@ Cada projeto é uma pasta comum em `Documentos/Ars et Labor`:
 
 ## LLMs
 
-O app usa a sua conta por meio dos CLIs oficiais, já logados: `claude` (Claude) e `codex` (ChatGPT). No Windows, ele também encontra os instalados no WSL. Nenhuma chave ou senha passa pelo app.
+O app usa as suas contas do Claude, do ChatGPT e do Gemini. Em **Configurações**, escolha a LLM padrão e como acessar cada uma:
+
+| | Assinatura | Chave de API |
+| --- | --- | --- |
+| LLMs | Claude e ChatGPT | Claude, ChatGPT e Gemini |
+| Como | CLIs oficiais já logados, `claude` e `codex`, inclusive os do WSL | API de cada empresa, pela biblioteca `genai` |
+| Custo | o do seu plano | por uso, à parte |
+| Segredo | o app não vê senha nem token | a chave fica no cofre de senhas do sistema |
+
+Não há uma biblioteca única para a assinatura: a Anthropic não permite que outros programas usem o login do Claude diretamente, e a `genai` só trabalha com chaves.
 
 ## Servidor MCP
 
@@ -108,12 +130,12 @@ Outros clientes MCP podem usar o mesmo executável, por stdio, com o argumento `
 | `gravar`, `parar` | botão do microfone; sem `projeto`, começa um novo |
 | `importar_audios` | Importar; recebe caminhos completos, inclusive do WSL, e `parar` cancela |
 | `refazer_transcricao` | botão ↻; `parar` cancela |
-| `lapidar` | Lapidar, com `claude` ou `chatgpt` |
+| `lapidar` | Lapidar, com `claude`, `chatgpt` ou `gemini`; sem `llm`, usa a padrão |
 | `estado` | texto ao vivo, progresso e avisos |
 | `abrir_pasta` | abrir a pasta do projeto |
 
 - **Modo:** `gravar`, `importar_audios` e `refazer_transcricao` aceitam `modo`: `ditado` ou `reuniao`. Sem ele, vale o do projeto.
-- **Idioma:** as mesmas ferramentas aceitam `idioma`: `pt`, `en`, `es`, `fr`, `de` ou `it`.
+- **Idioma:** as mesmas ferramentas aceitam `idioma`: `pt`, `en`, `es`, `fr`, `de` ou `it`. Num projeto novo, sem ele, vale o de Configurações.
 - **Tarefas longas:** cada chamada responde em até uns 45 segundos. O que não terminou continua em segundo plano, e `estado` acompanha.
 - **Microfone:** `gravar` abre o microfone de verdade. Deixe essa ferramenta pedindo confirmação no seu cliente. Se o cliente fechar, a gravação para e é salva; se ele matar o processo, o áudio gravado até ali fica na pasta.
 - **Privacidade:** o que uma ferramenta devolve, inclusive a transcrição, vai para a LLM do cliente que a chamou.
@@ -146,11 +168,12 @@ cargo run --release -p ars-core --example transcribe -- conversa.wav --meeting
 - **Ruído:** o som não passa por filtro. Nos testes, isolar a voz antes de transcrever (VoxLock) subiu o erro com música de 1,8% para 6,5% no Cohere. Em vez disso, no ditado, cada trecho é atribuído a alguém: só vai para "Ao fundo" se estiver 10 dB abaixo do volume habitual **e** a voz não parecer com nenhuma já aceita.
 - **Quem falou:** numa reunião, ao parar, a gravação inteira é dividida em trechos de uma voz só (pyannote segmentation 3.0). Cada trecho ganha uma impressão vocal (CAM++) e um tom, medido por FFT, e os trechos parecidos são agrupados (`people.rs`). Com uma pessoa só, não há marcação. O Cohere não informa horários, então o texto dele é alinhado ao do Parakeet, que informa. Em 48 conversas montadas com 6 vozes do MLS que não serviram para o ajuste, de 1 a 5 pessoas, a contagem acertou em 42; o agrupamento anterior, em 32. A fala atribuída à pessoa errada caiu de 15% para 8%.
 - **Impressão vocal:** um espectro médio por FFT confundiu pessoas em 11% a 17% das comparações; o CAM++, em 0,5%, melhor que outros sete modelos testados.
+- **Vozes entre projetos:** a comparação usa a média das impressões vocais de cada gravação e exige semelhança de 0,5, acima dos 0,35 usados dentro de uma conversa. Esse limite ainda não foi medido com muitas vozes; por isso o app só sugere (`voices.rs`).
 - **Nomes:** saem do texto, por regras locais (`names.rs`), sem LLM.
 - **Repetições:** o revisor às vezes trava ("não, não, não...") e engole o resto. Quando isso acontece, o bloco é dividido na maior pausa e revisado de novo.
 - **Refazer:** o botão ↻ (Ctrl+Shift+R) transcreve de novo a partir do áudio original, para aproveitar modelos e regras mais novos. O texto só é trocado no fim, e nenhuma versão guardada é sobrescrita. Lapidar também pode ser repetido quando quiser.
 - **Invenções:** o revisor pode criar frases a partir de ruído, então só vale quando concorda com o modelo ao vivo, ou quando este saiu do idioma do projeto.
-- **Limites conhecidos:** alguém falando perto e alto entra no texto; se o vizinho falar antes de você, a voz dele é aceita; sem uma pausa entre você e o vizinho, as falas ficam no mesmo trecho; vozes parecidas podem ser juntadas; a numeração das pessoas recomeça a cada gravação.
+- **Limites conhecidos:** alguém falando perto e alto entra no texto; se o vizinho falar antes de você, a voz dele é aceita; sem uma pausa entre você e o vizinho, as falas ficam no mesmo trecho; vozes parecidas podem ser juntadas.
 - **Idioma:** o Cohere exige o idioma de antemão; o Parakeet o escolhe sozinho. A saída do Parakeet é conferida pelas palavras de ligação (`language.rs`), e o bloco que saiu do idioma fecha na primeira pausa, porque um bloco novo costuma voltar ao normal.
 - **Embeddings:** não economizam tokens ao conversar com Claude ou ChatGPT, que só recebem texto. Servem para busca: com muitos projetos, dá para enviar só os trechos relevantes. Ficam para quando essa busca existir.
 - **Importação:** o Symphonia lê os formatos, com o `symphonia-opus` para o Opus. Tudo em Rust, sem precisar do ffmpeg.

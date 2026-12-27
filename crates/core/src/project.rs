@@ -10,7 +10,7 @@
 //!   ao-fundo.md       conversas próximas, separadas da transcrição
 //! ```
 
-use crate::{Language, Mode, Setup};
+use crate::{Language, Mode, Setup, write_atomic};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -301,6 +301,20 @@ impl Project {
         self.write(stage, text)
     }
 
+    /// Troca a marcação de quem fala, como "Pessoa 1", na transcrição e na versão lapidada. As
+    /// versões atuais ficam guardadas. Devolve quantas falas mudaram.
+    pub fn rename_speaker(&self, from: &str, to: &str) -> Result<usize> {
+        let mut changed = 0;
+        for stage in [Stage::Transcript, Stage::Polished] {
+            let (text, count) = rename_labels(&self.read(stage)?, from, to);
+            if count > 0 {
+                self.replace(stage, &text)?;
+                changed += count;
+            }
+        }
+        Ok(changed)
+    }
+
     /// Remove a pasta se ela só tem o `projeto.json`. Devolve se removeu.
     pub fn remove_if_empty(&self) -> bool {
         let only_meta = fs::read_dir(&self.dir).is_ok_and(|entries| entries.count() == 1);
@@ -325,11 +339,22 @@ fn numbered(dir: &Path, name: &str, extension: &str) -> impl Iterator<Item = Pat
     })
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let temp = path.with_extension("tmp");
-    fs::write(&temp, bytes)
-        .and_then(|_| fs::rename(&temp, path))
-        .with_context(|| format!("não foi possível salvar {}", path.display()))
+/// Só no começo da linha: "Pessoa 1" no meio de uma frase é conversa, não marcação. As LLMs às
+/// vezes põem a marcação em negrito.
+fn rename_labels(text: &str, from: &str, to: &str) -> (String, usize) {
+    let mut count = 0;
+    let lines = text.split('\n').map(|line| {
+        for (open, close) in [("", ":"), ("**", ":**"), ("**", "**:")] {
+            let label = format!("{open}{from}{close}");
+            if let Some(said) = line.strip_prefix(&label) {
+                count += 1;
+                return format!("{open}{to}{close}{said}");
+            }
+        }
+        line.to_owned()
+    });
+    let text = lines.collect::<Vec<_>>().join("\n");
+    (text, count)
 }
 
 /// Título provisório: a primeira frase, ou só o começo dela.
@@ -452,6 +477,29 @@ mod tests {
             )
             .unwrap();
         assert_eq!(reopen(&project).mode(), Mode::Meeting);
+    }
+
+    #[test]
+    fn renames_who_is_speaking() {
+        let root = tempfile::tempdir().unwrap();
+        let project = Project::create(root.path(), Mode::Meeting).unwrap();
+        let text = "Pessoa 1: Oi, Pessoa 1: tudo?\n\nPessoa 12: Tudo.\n\nPessoa 1: Bom.";
+        project.write(Stage::Transcript, text).unwrap();
+        project
+            .write(Stage::Polished, "**Pessoa 1:** Oi.\n\n**Pessoa 12**: Tudo.")
+            .unwrap();
+        assert_eq!(project.rename_speaker("Pessoa 1", "Ana").unwrap(), 3);
+        assert_eq!(
+            project.read(Stage::Transcript).unwrap(),
+            "Ana: Oi, Pessoa 1: tudo?\n\nPessoa 12: Tudo.\n\nAna: Bom."
+        );
+        assert_eq!(
+            project.read(Stage::Polished).unwrap(),
+            "**Ana:** Oi.\n\n**Pessoa 12**: Tudo."
+        );
+        assert_eq!(project.rename_speaker("Pessoa 9", "Ana").unwrap(), 0);
+        let backup = project.dir().join("transcricao.anterior.md");
+        assert_eq!(fs::read_to_string(backup).unwrap(), text);
     }
 
     #[test]

@@ -11,8 +11,10 @@ pub mod models;
 pub mod names;
 pub mod people;
 pub mod project;
+pub mod settings;
 pub mod speakers;
 pub mod speech;
+pub mod voices;
 
 /// O que acontece durante uma gravação, na ordem em que acontece.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +37,8 @@ pub enum Event {
     /// Texto da gravação inteira com as falas separadas por pessoa; substitui todos os blocos.
     /// Só acontece em reuniões, quando mais de uma pessoa falou.
     Conversation(String),
+    /// Quem falou na gravação, para reconhecer depois. Vem no fim, se alguém falou.
+    Voices(Vec<voices::Heard>),
     /// A captura ou a gravação do arquivo falhou.
     Error(String),
     /// Áudio salvo e último trecho transcrito. É sempre o último evento.
@@ -58,6 +62,17 @@ impl From<Mode> for Setup {
             ..Self::default()
         }
     }
+}
+
+/// Escreve ao lado e troca, para ninguém ler um arquivo pela metade.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let temp = path.with_extension("tmp");
+    path.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|_| std::fs::write(&temp, bytes))
+        .and_then(|_| std::fs::rename(&temp, path))
+        .with_context(|| format!("não foi possível salvar {}", path.display()))
 }
 
 pub type Sink = std::sync::Arc<dyn Fn(Event) + Send + Sync>;

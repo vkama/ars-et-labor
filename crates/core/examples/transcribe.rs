@@ -83,6 +83,11 @@ fn main() -> anyhow::Result<()> {
                 eprintln!("[{:5.1?}] falas separadas por pessoa", started.elapsed());
                 blocks = vec![(text, 0.0)];
             }
+            Event::Voices(voices) => {
+                for voice in voices {
+                    eprintln!("voz {:?}: {:.1}s", voice.label, voice.seconds);
+                }
+            }
             Event::Error(e) => eprintln!("erro: {e}"),
             Event::Done { seconds } => {
                 eprintln!(

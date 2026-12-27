@@ -41,8 +41,13 @@ pub fn normalized(word: &str) -> String {
 }
 
 /// Texto com uma fala por parágrafo, ou `None` se só uma pessoa falou. `genders` é o que o tom da
-/// voz de cada pessoa indica, e só ajuda a descobrir o nome dela.
-pub fn write(blocks: &[Spoken], turns: &[Turn], genders: &[Option<Gender>]) -> Option<String> {
+/// voz de cada pessoa indica, e só ajuda a descobrir o nome dela. Devolve também a marcação que
+/// cada voz de `turns` recebeu.
+pub fn write(
+    blocks: &[Spoken],
+    turns: &[Turn],
+    genders: &[Option<Gender>],
+) -> Option<(String, Vec<(usize, String)>)> {
     let mut said: Vec<(usize, String, f32)> = Vec::new();
     for block in blocks {
         let words: Vec<&str> = block.text.split_whitespace().collect();
@@ -96,7 +101,7 @@ pub fn write(blocks: &[Spoken], turns: &[Turn], genders: &[Option<Gender>]) -> O
         .iter()
         .map(|(person, text)| format!("{}: {text}", labels[*person]))
         .collect();
-    Some(lines.join("\n\n"))
+    Some((lines.join("\n\n"), people.into_iter().zip(labels).collect()))
 }
 
 /// Voz ativa no instante, ou a mais próxima. Numa sobreposição, vale o turno mais curto: é
@@ -219,7 +224,7 @@ mod tests {
         let text = "Vai passar por onde? Sim. A gente vai.";
         let blocks = [block(text, text)];
         assert_eq!(
-            write(&blocks, &turns, &[]).unwrap(),
+            write(&blocks, &turns, &[]).unwrap().0,
             "Pessoa 1: Vai passar por onde? Sim.\n\nPessoa 2: A gente vai."
         );
     }
@@ -236,7 +241,7 @@ mod tests {
         let text = "eu acho que sim mas ele não quer ir";
         let turns = [turn(0.0, 3.5, 0), turn(3.6, 9.0, 1)];
         assert_eq!(
-            write(&[block(text, text)], &turns, &[]).unwrap(),
+            write(&[block(text, text)], &turns, &[]).unwrap().0,
             "Pessoa 1: eu acho que sim\n\nPessoa 2: mas ele não quer ir"
         );
     }
@@ -247,7 +252,7 @@ mod tests {
         let turns = [turn(0.0, 4.4, 1), turn(4.5, 9.0, 0)];
         let genders = [Some(Gender::Male), Some(Gender::Female)];
         assert_eq!(
-            write(&[block(text, text)], &turns, &genders).unwrap(),
+            write(&[block(text, text)], &turns, &genders).unwrap().0,
             "Pessoa 1: João, vai passar por onde?\n\nJoão: Eu ainda não sei direito."
         );
     }

@@ -14,6 +14,7 @@ use crate::{
     models::ModelPaths,
     people::{self, Gender, Segment, ToneMeter},
     speakers::{self, Operators},
+    voices::{self, Heard},
 };
 use anyhow::{Context, Result};
 use sherpa_onnx::*;
@@ -182,8 +183,8 @@ impl Engine {
     }
 
     /// Separa a gravação inteira em turnos de fala. Cada turno aponta para uma pessoa, e a lista
-    /// traz o que o tom da voz de cada uma indica.
-    pub fn turns(&self, samples: &[f32]) -> (Vec<Turn>, Vec<Option<Gender>>) {
+    /// traz o que o tom da voz de cada uma indica. As vozes vêm na mesma ordem.
+    pub fn turns(&self, samples: &[f32]) -> (Vec<Turn>, Vec<Option<Gender>>, Vec<Heard>) {
         let Some(result) = self.diarizer.process(samples) else {
             return Default::default();
         };
@@ -217,7 +218,13 @@ impl Engine {
             frames[person].extend(tone);
         }
         let gender = |f| people::typical_tone(f).and_then(Gender::from_tone);
-        (turns, frames.into_iter().map(gender).collect())
+        let voices = voices::gather(&segments, &people, |i| {
+            let at = |seconds: f32| ((seconds * RATE as f32) as usize).min(samples.len());
+            let from = at(turns[i].start);
+            let to = at(turns[i].end).clamp(from, from + voices::SAMPLE_SECONDS * SECOND);
+            samples[from..to].to_vec()
+        });
+        (turns, frames.into_iter().map(gender).collect(), voices)
     }
 }
 
@@ -319,7 +326,13 @@ pub struct Live<'a> {
     drifted: bool,
     blocks: usize,
     operators: Operators,
+    /// Trechos dos operadores, com um pouco do áudio, para reconhecer as vozes depois.
+    heard: Vec<(Segment, Vec<f32>)>,
 }
+
+/// Num ditado longo, os primeiros trechos já descrevem as vozes.
+const HEARD_SEGMENTS: usize = 200;
+const HEARD_SAMPLES: usize = 40;
 
 impl<'a> Live<'a> {
     pub fn new(engine: &'a Engine, setup: Setup, sink: Sink) -> Result<Self> {
@@ -351,6 +364,7 @@ impl<'a> Live<'a> {
             drifted: false,
             blocks: 0,
             operators: Operators::default(),
+            heard: Vec::new(),
         })
     }
 
@@ -434,8 +448,31 @@ impl<'a> Live<'a> {
 
     fn is_operator(&mut self, samples: &[f32]) -> bool {
         // Curto demais para reconhecer a voz: fica com o operador.
-        speakers::listen(&self.engine.voices, RATE, samples)
-            .is_none_or(|voice| self.operators.accept(voice))
+        let Some(voice) = speakers::listen(&self.engine.voices, RATE, samples) else {
+            return true;
+        };
+        let embedding = voice.embedding.clone();
+        let accepted = self.operators.accept(voice);
+        if accepted && self.heard.len() < HEARD_SEGMENTS {
+            let keep = match self.heard.len() < HEARD_SAMPLES {
+                true => samples.len().min(voices::SAMPLE_SECONDS * SECOND),
+                false => 0,
+            };
+            let segment = Segment {
+                seconds: samples.len() as f32 / RATE as f32,
+                voice: Some(embedding),
+                tone: None,
+            };
+            self.heard.push((segment, samples[..keep].to_vec()));
+        }
+        accepted
+    }
+
+    /// Quem ditou. Numa reunião, quem sabe é [`Engine::turns`].
+    pub fn voices(self) -> Vec<Heard> {
+        let (segments, samples): (Vec<_>, Vec<_>) = self.heard.into_iter().unzip();
+        let people = people::group(&segments);
+        voices::gather(&segments, &people, |i| samples[i].clone())
     }
 
     /// Atualiza a hipótese ao vivo. Chame só quando não houver áudio na fila.
@@ -463,7 +500,7 @@ impl<'a> Live<'a> {
         }
     }
 
-    pub fn finish(mut self) -> Vec<Block> {
+    pub fn finish(&mut self) -> Vec<Block> {
         if !self.carry.is_empty() {
             self.carry.resize(WINDOW, 0.0);
             self.vad.accept_waveform(&self.carry);

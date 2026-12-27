@@ -9,6 +9,7 @@ use crate::{
     conversation::{self, Spoken},
     media,
     speech::{Block, Engine, Live, RATE, Review},
+    voices::Heard,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use cpal::{
@@ -455,6 +456,7 @@ pub fn spawn_pipeline(
                 whole.extend_from_slice(samples);
             }
         };
+        let mut voices = Vec::new();
         match Live::new(&engine, setup, sink.clone()) {
             Ok(mut live) => {
                 while let Ok(samples) = speech.recv() {
@@ -473,6 +475,7 @@ pub fn spawn_pipeline(
                 }
                 if !cancelled.load(Ordering::Relaxed) {
                     review(live.finish());
+                    voices = live.voices();
                 }
             }
             Err(error) => sink(Event::Error(error.to_string())),
@@ -481,15 +484,137 @@ pub fn spawn_pipeline(
         let spoken = reviewing.join().unwrap_or_default();
         if setup.mode.separates_people() && !spoken.is_empty() && !cancelled.load(Ordering::Relaxed)
         {
-            let (turns, genders) = engine.turns(&whole);
-            if let Some(text) = conversation::write(&spoken, &turns, &genders) {
-                sink(Event::Conversation(text));
+            let (turns, genders, heard) = engine.turns(&whole);
+            voices = heard;
+            match conversation::write(&spoken, &turns, &genders) {
+                Some((text, labels)) => {
+                    for (person, label) in labels {
+                        voices[person].label = Some(label);
+                    }
+                    // Quem não aparece no texto era só um ruído.
+                    voices.retain(|voice| voice.label.is_some());
+                    sink(Event::Conversation(text));
+                }
+                None => keep_main(&mut voices),
             }
+        }
+        if !voices.is_empty() && !cancelled.load(Ordering::Relaxed) {
+            sink(Event::Voices(voices));
         }
         let seconds = writing.join().unwrap_or_default();
         sink(Event::Done { seconds });
     });
     Ok(())
+}
+
+/// Se o texto é de uma pessoa só, vale a voz que mais falou.
+fn keep_main(voices: &mut Vec<Heard>) {
+    voices.sort_by(|a, b| b.seconds.total_cmp(&a.seconds));
+    voices.truncate(1);
+}
+
+/// Quem fala em gravações já salvas, sem transcrever de novo.
+pub fn listen_for_voices(paths: &[PathBuf], engine: &Engine) -> Result<Vec<Heard>> {
+    let mut whole = Vec::new();
+    for path in paths {
+        read_aac(path, |samples| {
+            whole.extend(samples);
+            true
+        })?;
+        whole.extend(vec![0.0; 3 * RATE as usize]);
+    }
+    Ok(engine.turns(&whole).2)
+}
+
+/// Áudio tocando. Descartar interrompe.
+pub struct Playback {
+    stop: Sender<()>,
+    playing: Arc<AtomicBool>,
+}
+
+impl Playback {
+    /// Toca um arquivo curto na saída padrão.
+    pub fn start(path: &Path) -> Result<Self> {
+        let mut samples = Vec::new();
+        media::read(path, |block| {
+            samples.extend(block);
+            true
+        })?;
+        let (stop, stopped) = channel::<()>();
+        let (ready_tx, ready) = channel();
+        let playing = Arc::new(AtomicBool::new(true));
+        let done = playing.clone();
+        thread::spawn(move || {
+            let length = Duration::from_secs_f32(samples.len() as f32 / media::RATE as f32);
+            match open_speaker(samples) {
+                Ok(_stream) => {
+                    let _ = ready_tx.send(Ok(()));
+                    // Uma folga para o fim da fala sair do aparelho.
+                    let _ = stopped.recv_timeout(length + Duration::from_millis(300));
+                }
+                Err(error) => drop(ready_tx.send(Err(error))),
+            }
+            done.store(false, Ordering::Relaxed);
+        });
+        ready.recv().context("o áudio não iniciou")??;
+        Ok(Self { stop, playing })
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playing.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+    }
+}
+
+fn open_speaker(samples: Vec<f32>) -> Result<cpal::Stream> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .context("nenhuma saída de áudio encontrada")?;
+    let config = device
+        .default_output_config()
+        .context("não foi possível abrir a saída de áudio")?;
+    let rate = config.sample_rate();
+    let samples = match rate == media::RATE {
+        true => samples,
+        false => LinearResampler::create(media::RATE as i32, rate as i32)
+            .context("resampler")?
+            .resample(&samples, true),
+    };
+    let stream = match config.sample_format() {
+        SampleFormat::F32 => play::<f32>(&device, config, samples),
+        SampleFormat::I16 => play::<i16>(&device, config, samples),
+        SampleFormat::I32 => play::<i32>(&device, config, samples),
+        other => bail!("formato de áudio não suportado: {other}"),
+    }?;
+    stream.play()?;
+    Ok(stream)
+}
+
+fn play<T>(
+    device: &cpal::Device,
+    config: cpal::SupportedStreamConfig,
+    samples: Vec<f32>,
+) -> Result<cpal::Stream>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let channels = config.channels().max(1) as usize;
+    let mut samples = samples.into_iter();
+    Ok(device.build_output_stream(
+        config.into(),
+        move |data: &mut [T], _: &_| {
+            for frame in data.chunks_mut(channels) {
+                frame.fill(T::from_sample(samples.next().unwrap_or(0.0)));
+            }
+        },
+        |_| {},
+        None,
+    )?)
 }
 
 /// Volume em escala perceptual: −60 dB vira 0, 0 dB vira 1.

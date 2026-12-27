@@ -15,6 +15,7 @@ use ars_core::{
     Language, Mode,
     llm::Provider,
     project::{self, Stage},
+    settings::Settings,
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
@@ -121,12 +122,12 @@ impl From<Idioma> for Language {
     }
 }
 
-#[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 enum Llm {
-    #[default]
     Claude,
     Chatgpt,
+    Gemini,
 }
 
 impl From<Llm> for Provider {
@@ -134,6 +135,7 @@ impl From<Llm> for Provider {
         match llm {
             Llm::Claude => Provider::Claude,
             Llm::Chatgpt => Provider::ChatGpt,
+            Llm::Gemini => Provider::Gemini,
         }
     }
 }
@@ -151,7 +153,8 @@ struct Refazer {
     /// `ditado` para uma pessoa falando com o app; `reuniao` para conversa entre várias pessoas.
     /// Sem isso, vale o modo do projeto; num projeto novo, `ditado`.
     modo: Option<Modo>,
-    /// Idioma predominante da fala. Sem isso, vale o do projeto; num projeto novo, `pt`.
+    /// Idioma predominante da fala. Sem isso, vale o do projeto; num projeto novo, o das
+    /// configurações do app.
     idioma: Option<Idioma>,
 }
 
@@ -179,7 +182,8 @@ struct Gravar {
     /// `ditado` para uma pessoa falando com o app; `reuniao` para conversa entre várias pessoas.
     /// Sem isso, vale o modo do projeto; num projeto novo, `ditado`.
     modo: Option<Modo>,
-    /// Idioma predominante da fala. Sem isso, vale o do projeto; num projeto novo, `pt`.
+    /// Idioma predominante da fala. Sem isso, vale o do projeto; num projeto novo, o das
+    /// configurações do app.
     idioma: Option<Idioma>,
 }
 
@@ -192,7 +196,8 @@ struct Importar {
     /// `ditado` para uma pessoa falando com o app; `reuniao` para conversa entre várias pessoas.
     /// Sem isso, vale o modo do projeto; num projeto novo, `ditado`.
     modo: Option<Modo>,
-    /// Idioma predominante da fala. Sem isso, vale o do projeto; num projeto novo, `pt`.
+    /// Idioma predominante da fala. Sem isso, vale o do projeto; num projeto novo, o das
+    /// configurações do app.
     idioma: Option<Idioma>,
 }
 
@@ -200,9 +205,8 @@ struct Importar {
 struct Lapidar {
     /// Id do projeto, como aparece em `listar_projetos`.
     projeto: String,
-    /// LLM usada, pela conta da própria pessoa. O padrão é `claude`.
-    #[serde(default)]
-    llm: Llm,
+    /// LLM usada, pela conta da própria pessoa. Sem isso, vale a das configurações do app.
+    llm: Option<Llm>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -465,8 +469,11 @@ impl Server {
         &self,
         Parameters(Lapidar { projeto, llm }): Parameters<Lapidar>,
     ) -> Result<String, String> {
-        self.run(move |s| s.polish(&projeto, llm.into(), WAIT))
-            .await
+        self.run(move |s| {
+            let chosen = || Settings::load().unwrap_or_default().provider;
+            s.polish(&projeto, llm.map_or_else(chosen, Provider::from), WAIT)
+        })
+        .await
     }
 
     /// Mostra o que está acontecendo: gravação e texto ao vivo, progresso, modelos de fala e o

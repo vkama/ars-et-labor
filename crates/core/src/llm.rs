@@ -1,10 +1,25 @@
-//! LLMs pela conta do próprio usuário, através dos CLIs oficiais já logados.
+//! LLMs pela conta do próprio usuário, de dois jeitos:
 //!
-//! O app nunca vê senha, token ou chave: quem autentica é o `claude` ou o `codex`. No Windows,
-//! se o CLI não existir nativamente, usa o do WSL.
+//! - **Assinatura:** pelos CLIs oficiais já logados. O app não vê senha nem token: quem autentica
+//!   é o `claude` ou o `codex`. No Windows, se o CLI não existir nativamente, usa o do WSL.
+//! - **Chave de API:** pela API de cada empresa, com a biblioteca `genai`. A chave fica no cofre
+//!   de senhas do sistema.
+//!
+//! Não há como unir os dois numa biblioteca: as empresas não deixam outros programas usarem o
+//! login da assinatura diretamente. O Gemini só tem o segundo.
 
-use crate::Mode;
+use crate::{
+    Mode,
+    settings::{Access, Account, Settings},
+};
 use anyhow::{Context, Result, bail};
+use genai::{
+    Client, ModelIden,
+    adapter::AdapterKind,
+    chat::{ChatMessage, ChatOptions, ChatRequest, ReasoningEffort, StopReason},
+    resolver::{AuthData, AuthResolver},
+};
+use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
     process::{Child, Command, Stdio},
@@ -18,11 +33,24 @@ fn timeout(prompt: &str) -> Duration {
     Duration::from_secs(300 + prompt.len() as u64 / 50)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Provider {
+    #[default]
     Claude,
     ChatGpt,
+    Gemini,
 }
+
+/// Situação do CLI de uma LLM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Login {
+    Missing,
+    LoggedOut,
+    Ready,
+}
+
+const SYSTEM: &str = "Voce edita transcricoes de fala. Responda somente com o texto pedido.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Host {
@@ -62,12 +90,28 @@ fn run(mut command: Command) -> Result<String> {
 }
 
 impl Provider {
-    pub const ALL: [Provider; 2] = [Provider::Claude, Provider::ChatGpt];
+    pub const ALL: [Provider; 3] = [Provider::Claude, Provider::ChatGpt, Provider::Gemini];
+    /// As que têm um CLI para usar a assinatura e o MCP.
+    pub const WITH_CLI: [Provider; 2] = [Provider::Claude, Provider::ChatGpt];
 
     pub fn label(self) -> &'static str {
         match self {
             Provider::Claude => "Claude",
             Provider::ChatGpt => "ChatGPT",
+            Provider::Gemini => "Gemini",
+        }
+    }
+
+    pub fn has_cli(self) -> bool {
+        Self::WITH_CLI.contains(&self)
+    }
+
+    /// Onde a pessoa cria uma chave de API.
+    pub fn keys_page(self) -> &'static str {
+        match self {
+            Provider::Claude => "https://platform.claude.com/settings/keys",
+            Provider::ChatGpt => "https://platform.openai.com/api-keys",
+            Provider::Gemini => "https://aistudio.google.com/apikey",
         }
     }
 
@@ -75,6 +119,7 @@ impl Provider {
         match self {
             Provider::Claude => "claude",
             Provider::ChatGpt => "codex",
+            Provider::Gemini => "gemini",
         }
     }
 
@@ -82,6 +127,7 @@ impl Provider {
         match self {
             Provider::Claude => "Abra o terminal, rode `claude` e entre com /login.",
             Provider::ChatGpt => "Abra o terminal e rode `codex login`.",
+            Provider::Gemini => "Use uma chave de API.",
         }
     }
 
@@ -101,7 +147,7 @@ impl Provider {
                 "--effort",
                 "low",
                 "--system-prompt",
-                "Voce edita transcricoes de fala. Responda somente com o texto pedido.",
+                SYSTEM,
             ],
             Provider::ChatGpt => &[
                 "exec",
@@ -116,6 +162,7 @@ impl Provider {
                 "model_reasoning_effort=low",
                 "-",
             ],
+            Provider::Gemini => &[],
         }
     }
 
@@ -146,7 +193,7 @@ impl Provider {
             }
             let args: &[&str] = match self {
                 Provider::Claude => &["mcp", "add", "--scope", "user", MCP_NAME, "--", &exe, "mcp"],
-                Provider::ChatGpt => &["mcp", "add", MCP_NAME, "--", &exe, "mcp"],
+                _ => &["mcp", "add", MCP_NAME, "--", &exe, "mcp"],
             };
             self.run(host, args)
                 .with_context(|| format!("não foi possível conectar o {}", self.label()))?;
@@ -164,6 +211,7 @@ impl Provider {
         let cell = match self {
             Provider::Claude => &CLAUDE,
             Provider::ChatGpt => &CHATGPT,
+            Provider::Gemini => return None,
         };
         // Só o sucesso fica guardado: o usuário pode instalar o CLI com o app aberto.
         if cell.get().is_none() {
@@ -175,7 +223,231 @@ impl Provider {
         cell.get().copied()
     }
 
-    pub fn ask(self, prompt: &str) -> Result<String> {
+    /// Consulta o CLI; pode levar alguns segundos.
+    pub fn login(self) -> Login {
+        let Some(host) = self.host() else {
+            return Login::Missing;
+        };
+        let ready = match self {
+            Provider::Claude => self
+                .run(host, &["auth", "status"])
+                .ok()
+                .and_then(|out| serde_json::from_str::<serde_json::Value>(&out).ok())
+                .is_some_and(|status| status["loggedIn"] == true),
+            _ => self.run(host, &["login", "status"]).is_ok(),
+        };
+        if ready {
+            Login::Ready
+        } else {
+            Login::LoggedOut
+        }
+    }
+
+    /// Abre um terminal com o login do CLI, que segue no navegador.
+    pub fn open_login(self) -> Result<()> {
+        let host = self.host().context("o CLI não está instalado")?;
+        let args: &[&str] = match self {
+            Provider::Claude => &["auth", "login"],
+            _ => &["login"],
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            command(host, self.program(), args)
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .spawn()
+                .context("não foi possível abrir o terminal")?;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (host, args);
+            bail!("{}", self.login_hint())
+        }
+    }
+
+    // --- Chave de API -----------------------------------------------------------------------
+
+    fn vault(self) -> Result<keyring::Entry> {
+        let user = self.label().to_lowercase();
+        keyring::Entry::new("ars-et-labor", &user).context("cofre de senhas indisponível")
+    }
+
+    fn key(self) -> Result<Option<String>> {
+        match self.vault()?.get_password() {
+            Ok(key) => Ok(Some(key)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(error) => Err(error).context("não foi possível ler a chave no cofre de senhas"),
+        }
+    }
+
+    pub fn has_key(self) -> Result<bool> {
+        Ok(self.key()?.is_some())
+    }
+
+    pub fn set_key(self, key: &str) -> Result<()> {
+        let key = key.trim();
+        if key.is_empty() || key.chars().any(char::is_whitespace) {
+            bail!("a chave não parece completa");
+        }
+        self.vault()?
+            .set_password(key)
+            .context("não foi possível guardar a chave no cofre de senhas")
+    }
+
+    pub fn remove_key(self) -> Result<()> {
+        match self.vault()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error).context("não foi possível apagar a chave"),
+        }
+    }
+
+    fn required_key(self) -> Result<String> {
+        self.key()?.with_context(|| {
+            format!(
+                "falta a chave de API do {}. Informe-a em Configurações",
+                self.label()
+            )
+        })
+    }
+
+    /// Modelos de texto que a chave pode usar. Serve também para conferir a chave.
+    pub fn models(self) -> Result<Vec<String>> {
+        let key = self.required_key()?;
+        let adapter = match self {
+            Provider::Claude => AdapterKind::Anthropic,
+            Provider::ChatGpt => AdapterKind::OpenAI,
+            Provider::Gemini => AdapterKind::Gemini,
+        };
+        let auth = AuthData::from_single(key.clone());
+        let list = async { Client::new()?.all_model_names(adapter, auth).await };
+        let names = wait(Duration::from_secs(30), list)?
+            .map_err(|error| self.api_error(&error.to_string(), &key))?;
+        let mut names: Vec<String> = names.into_iter().filter(|n| self.writes_text(n)).collect();
+        names.sort();
+        names.dedup();
+        if names.is_empty() {
+            bail!("a chave não dá acesso a nenhum modelo de texto");
+        }
+        Ok(names)
+    }
+
+    fn writes_text(self, model: &str) -> bool {
+        const OTHERS: [&str; 14] = [
+            "audio",
+            "image",
+            "realtime",
+            "transcribe",
+            "tts",
+            "search",
+            "codex",
+            "instruct",
+            "embedding",
+            "live",
+            "robotics",
+            "computer",
+            "vision",
+            "deep-research",
+        ];
+        let family = match self {
+            Provider::Claude => "claude-",
+            Provider::ChatGpt => "gpt-",
+            Provider::Gemini => "gemini-",
+        };
+        model.starts_with(family) && !OTHERS.iter().any(|other| model.contains(other))
+    }
+
+    /// Um modelo equilibrado para começar; corrigir texto não pede o maior de todos.
+    pub fn suggest(self, models: &[String]) -> Option<String> {
+        let kind = match self {
+            Provider::Claude => "sonnet",
+            Provider::ChatGpt => "mini",
+            Provider::Gemini => "flash",
+        };
+        let stable = |m: &&String| !m.contains("preview") && !m.contains("lite");
+        let fits = models.iter().filter(stable).filter(|m| m.contains(kind));
+        fits.max().or(models.last()).cloned()
+    }
+
+    fn ask_api(self, account: &Account, prompt: &str) -> Result<String> {
+        let key = self.required_key()?;
+        let model = account
+            .model
+            .as_deref()
+            .with_context(|| format!("escolha um modelo do {} em Configurações", self.label()))?;
+        let adapter = match self {
+            Provider::Claude => AdapterKind::Anthropic,
+            Provider::ChatGpt => AdapterKind::OpenAIResp,
+            Provider::Gemini => AdapterKind::Gemini,
+        };
+        let auth = key.clone();
+        let resolver = AuthResolver::from_resolver_fn(
+            move |_: ModelIden| -> Result<Option<AuthData>, genai::resolver::Error> {
+                Ok(Some(AuthData::from_single(auth.clone())))
+            },
+        );
+        let request = ChatRequest::default()
+            .with_system(SYSTEM)
+            .append_message(ChatMessage::user(prompt));
+        let ask = async {
+            let client = Client::builder().with_auth_resolver(resolver).build()?;
+            let model = ModelIden::new(adapter, model);
+            let options = ChatOptions::default().with_reasoning_effort(ReasoningEffort::Low);
+            let answer = client
+                .exec_chat(model.clone(), request.clone(), Some(&options))
+                .await;
+            match answer {
+                // Nem todo modelo aceita escolher o esforço.
+                Err(error) if error.to_string().to_lowercase().contains("effort") => {
+                    client.exec_chat(model, request, None).await
+                }
+                other => other,
+            }
+        };
+        let answer = wait(timeout(prompt), ask)?
+            .map_err(|error| self.api_error(&error.to_string(), &key))?;
+        match &answer.stop_reason {
+            // Um texto pela metade não pode passar por lapidado.
+            Some(StopReason::MaxTokens(_)) => bail!(
+                "o texto é longo demais para o modelo {model}; escolha outro em Configurações"
+            ),
+            Some(StopReason::ContentFilter(_)) => {
+                bail!("o {} recusou o conteúdo", self.label())
+            }
+            _ => {}
+        }
+        let text = answer.into_texts().concat();
+        if text.trim().is_empty() {
+            bail!("{} respondeu sem texto", self.label());
+        }
+        Ok(text.trim().to_owned())
+    }
+
+    fn api_error(self, details: &str, key: &str) -> anyhow::Error {
+        let details = details.replace(key, "…");
+        let lower = details.to_lowercase();
+        let refused = ["401", "403", "api key not valid", "api_key_invalid"];
+        if refused.iter().any(|hint| lower.contains(hint)) {
+            return anyhow::anyhow!(
+                "a chave do {} foi recusada. Confira-a em Configurações",
+                self.label()
+            );
+        }
+        if lower.contains("429") {
+            return anyhow::anyhow!(
+                "o {} recusou por limite de uso ou falta de crédito na conta da API",
+                self.label()
+            );
+        }
+        let short: String = details.chars().take(300).collect();
+        anyhow::anyhow!("{} não respondeu: {short}", self.label())
+    }
+
+    pub fn ask(self, account: &Account, prompt: &str) -> Result<String> {
+        if !self.has_cli() || account.access == Access::Key {
+            return self.ask_api(account, prompt);
+        }
         let Some(host) = self.host() else {
             bail!(
                 "{} não encontrado. Instale o CLI `{}`. {}",
@@ -204,6 +476,16 @@ impl Provider {
             line.unwrap_or("sem detalhes")
         )
     }
+}
+
+/// Roda uma chamada de rede até o fim, com limite. O resto do app não é assíncrono.
+fn wait<T>(limit: Duration, work: impl Future<Output = T>) -> Result<T> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime
+        .block_on(async { tokio::time::timeout(limit, work).await })
+        .context("a LLM demorou demais e foi interrompida")
 }
 
 fn needs_login(details: &str) -> bool {
@@ -341,10 +623,12 @@ pub fn polish(provider: Provider, mode: Mode, transcript: &str) -> Result<Polish
         Mode::Dictation => DICTATION,
         Mode::Meeting => MEETING,
     };
-    let answer = provider.ask(&format!(
+    let settings = Settings::load()?;
+    let prompt = format!(
         "{rules}\n{ALWAYS}\n\n<transcricao>\n{}\n</transcricao>",
         transcript.trim()
-    ))?;
+    );
+    let answer = provider.ask(settings.account(provider), &prompt)?;
     Ok(parse_polished(&answer))
 }
 
@@ -374,6 +658,28 @@ mod tests {
         assert_eq!(p.text, "Pinte de amarelo claro.");
         assert_eq!(parse_polished("Só texto").title, None);
         assert_eq!(parse_polished("# Só título").text, "# Só título");
+    }
+
+    #[test]
+    fn only_text_models_are_offered() {
+        let models = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert!(Provider::Gemini.writes_text("gemini-9-flash"));
+        assert!(!Provider::Gemini.writes_text("gemini-9-flash-image"));
+        assert!(!Provider::ChatGpt.writes_text("text-embedding-3-small"));
+        let list = models(&["gemini-8-flash", "gemini-9-flash", "gemini-9-pro"]);
+        let chosen = Provider::Gemini.suggest(&list);
+        assert_eq!(chosen.as_deref(), Some("gemini-9-flash"));
+        let only = models(&["claude-x"]);
+        assert_eq!(Provider::Claude.suggest(&only).as_deref(), Some("claude-x"));
+        assert_eq!(Provider::Claude.suggest(&[]), None);
+    }
+
+    #[test]
+    fn api_errors_hide_the_key() {
+        let error = |details: &str| Provider::Gemini.api_error(details, "segredo").to_string();
+        assert!(!error("falha em x?key=segredo").contains("segredo"));
+        assert!(error("status 401 Unauthorized").contains("recusada"));
+        assert!(error("status: 429").contains("limite"));
     }
 
     #[test]
