@@ -28,6 +28,7 @@ use std::{
         mpsc::{Receiver, Sender, channel, sync_channel},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 const AAC_RATES: [u32; 9] = [
@@ -37,33 +38,97 @@ const AAC_RATES: [u32; 9] = [
 /// Gravação em andamento. Parar (ou descartar) encerra a captura; o que falta chega pelos
 /// eventos, terminando em [`Event::Done`].
 pub struct Recording {
-    _stop: Sender<()>,
+    signals: Sender<Signal>,
 }
 
+enum Signal {
+    Stop,
+    /// A captura de número `.0` morreu: o microfone padrão mudou, ou foi desconectado.
+    Lost(usize),
+}
+
+/// Quanto esperar por outro microfone antes de encerrar a gravação.
+const REOPEN_LIMIT: Duration = Duration::from_secs(5);
+
 impl Recording {
-    /// Abre o microfone padrão e grava em `path`.
+    /// Abre o microfone padrão e grava em `path`. Se o padrão mudar, continua no novo.
     pub fn start(path: PathBuf, mode: Mode, engine: Arc<Engine>, sink: Sink) -> Result<Self> {
-        let (stop, stopped) = channel::<()>();
+        let (signals, received) = channel();
         let (ready_tx, ready) = channel();
         let (audio_tx, audio) = channel();
-        let errors = sink.clone();
+        let (lost, errors) = (signals.clone(), sink.clone());
         // O `Stream` não pode mudar de thread em todas as plataformas, então vive nesta.
-        thread::spawn(move || match open_microphone(audio_tx, errors) {
-            Ok((stream, rate)) => {
-                let _ = ready_tx.send(Ok(rate));
-                let _ = stopped.recv(); // retorna quando `Recording` é descartado
-                drop(stream);
-            }
-            Err(error) => {
-                let _ = ready_tx.send(Err(error));
+        thread::spawn(move || {
+            let open = |id, rate| {
+                let (lost, errors) = (lost.clone(), errors.clone());
+                open_microphone(rate, audio_tx.clone(), move |error| match error.kind() {
+                    ErrorKind::DeviceChanged | ErrorKind::Xrun | ErrorKind::RealtimeDenied => {}
+                    ErrorKind::StreamInvalidated | ErrorKind::DeviceNotAvailable => {
+                        let _ = lost.send(Signal::Lost(id));
+                    }
+                    _ => errors(Event::Error(format!("microfone: {error}"))),
+                })
+            };
+            let (stream, rate) = match open(0, None) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                    return;
+                }
+            };
+            let _ = ready_tx.send(Ok(rate));
+            // O arquivo e a transcrição seguem na taxa do primeiro microfone.
+            let reopen = |id| open(id, Some(rate)).map(|(stream, _)| stream);
+            if let Err(error) = keep_open(stream, &received, REOPEN_LIMIT, reopen) {
+                errors(Event::Error(format!("microfone: {error:#}")));
             }
         });
         let rate = ready.recv().context("a captura de áudio não iniciou")??;
+        let recording = Self { signals };
         spawn_pipeline(Some(&path), rate, audio, mode, engine, sink, Arc::default())?;
-        Ok(Self { _stop: stop })
+        Ok(recording)
     }
 
     pub fn stop(self) {}
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        let _ = self.signals.send(Signal::Stop);
+    }
+}
+
+/// Mantém uma captura viva até [`Signal::Stop`], trocando-a por outra sempre que ela morre.
+fn keep_open<S>(
+    first: S,
+    signals: &Receiver<Signal>,
+    limit: Duration,
+    mut open: impl FnMut(usize) -> Result<S>,
+) -> Result<()> {
+    let mut stream = Some(first);
+    let mut id = 0;
+    loop {
+        match signals.recv() {
+            Ok(Signal::Lost(lost)) if lost == id => {}
+            Ok(Signal::Lost(_)) => continue, // aviso atrasado de uma captura já trocada
+            Ok(Signal::Stop) | Err(_) => return Ok(()),
+        }
+        drop(stream.take());
+        let since = Instant::now();
+        while stream.is_none() {
+            id += 1;
+            match open(id) {
+                Ok(new) => stream = Some(new),
+                Err(error) if since.elapsed() >= limit => return Err(error),
+                // Ao desconectar um microfone, o Windows leva um instante para eleger outro.
+                Err(_) => {
+                    if let Ok(Signal::Stop) = signals.recv_timeout(Duration::from_millis(200)) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Transcrição refeita a partir de gravações salvas. Usa os mesmos eventos de uma gravação.
@@ -213,19 +278,34 @@ fn read_aac(path: &Path, mut each: impl FnMut(Vec<f32>) -> bool) -> Result<()> {
     }
 }
 
-fn open_microphone(audio: Sender<Vec<f32>>, errors: Sink) -> Result<(cpal::Stream, u32)> {
+/// Abre o microfone padrão do momento e entrega mono na taxa `rate` ou, sem ela, na do aparelho.
+fn open_microphone(
+    rate: Option<u32>,
+    audio: Sender<Vec<f32>>,
+    failed: impl FnMut(cpal::Error) + Send + 'static,
+) -> Result<(cpal::Stream, u32)> {
     let device = cpal::default_host()
         .default_input_device()
         .context("nenhum microfone encontrado")?;
     let config = device
         .default_input_config()
         .context("não foi possível abrir o microfone (confira a permissão de acesso)")?;
-    let rate = config.sample_rate();
+    let native = config.sample_rate();
+    let rate = rate.unwrap_or(native);
+    let resampler = (rate != native)
+        .then(|| LinearResampler::create(native as i32, rate as i32).context("resampler"))
+        .transpose()?;
+    let send = move |mono: Vec<f32>| {
+        let _ = audio.send(match &resampler {
+            Some(resampler) => resampler.resample(&mono, false),
+            None => mono,
+        });
+    };
     let stream = match config.sample_format() {
-        SampleFormat::F32 => build::<f32>(&device, config, audio, errors),
-        SampleFormat::I16 => build::<i16>(&device, config, audio, errors),
-        SampleFormat::I32 => build::<i32>(&device, config, audio, errors),
-        SampleFormat::U8 => build::<u8>(&device, config, audio, errors),
+        SampleFormat::F32 => build::<f32>(&device, config, send, failed),
+        SampleFormat::I16 => build::<i16>(&device, config, send, failed),
+        SampleFormat::I32 => build::<i32>(&device, config, send, failed),
+        SampleFormat::U8 => build::<u8>(&device, config, send, failed),
         other => bail!("formato de áudio não suportado: {other}"),
     }?;
     stream.play()?;
@@ -235,8 +315,8 @@ fn open_microphone(audio: Sender<Vec<f32>>, errors: Sink) -> Result<(cpal::Strea
 fn build<T>(
     device: &cpal::Device,
     config: cpal::SupportedStreamConfig,
-    audio: Sender<Vec<f32>>,
-    errors: Sink,
+    send: impl Fn(Vec<f32>) + Send + 'static,
+    failed: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample,
@@ -250,12 +330,9 @@ where
                 .chunks_exact(channels)
                 .map(|f| f.iter().map(|&s| f32::from_sample(s)).sum::<f32>() / channels as f32)
                 .collect();
-            let _ = audio.send(mono);
+            send(mono);
         },
-        move |error: cpal::Error| match error.kind() {
-            ErrorKind::DeviceChanged | ErrorKind::Xrun | ErrorKind::RealtimeDenied => {}
-            _ => errors(Event::Error(format!("microfone: {error}"))),
-        },
+        failed,
         None,
     )?)
 }
@@ -522,6 +599,27 @@ mod tests {
         fs::write(&path, b"isto nao e audio").unwrap();
         assert!(read(&path).is_err());
         assert!(read(&dir.path().join("nada.aac")).is_err());
+    }
+
+    #[test]
+    fn a_lost_microphone_is_replaced() {
+        let (tx, rx) = channel();
+        tx.send(Signal::Lost(0)).unwrap();
+        tx.send(Signal::Lost(0)).unwrap(); // repetido: não reabre de novo
+        let mut opened = Vec::new();
+        keep_open((), &rx, REOPEN_LIMIT, |id| {
+            opened.push(id);
+            if id == 1 {
+                bail!("ainda sem microfone");
+            }
+            tx.send(Signal::Stop).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(opened, [1, 2]);
+
+        tx.send(Signal::Lost(0)).unwrap();
+        assert!(keep_open((), &rx, Duration::ZERO, |_| bail!("nenhum")).is_err());
     }
 
     #[test]
