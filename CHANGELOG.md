@@ -2,6 +2,14 @@
 
 O app mostra este arquivo a quem acabou de atualizar. `installer/release.sh` escreve cada versão; a mais nova vem primeiro.
 
+## 0.2.0 (27/12/2026)
+
+- **Voz nova na conversa:** o projeto pergunta de quem é cada voz sem nome, uma por vez, começando por quem mais falou. Ouça um trecho e dê um nome, escolha alguém conhecido ou pule. O nome vai para o texto e para a aba Vozes.
+- **Gravou uma conversa como ditado?** Clique em **Conversa** durante a gravação, sem parar: o app ouve de novo o que já foi gravado, no modo certo, e continua. O caminho inverso também vale.
+- **Refazer depois de parar:** escolha o outro modo e clique em **Refazer como conversa** (ou como ditado). Se o app notar mais de uma voz num ditado, ele mesmo oferece. O texto anterior fica guardado na pasta do projeto.
+- **"Reunião" agora se chama "Conversa":** o modo também serve para entrevistas, aulas e bate-papos. O botão Reunião online virou **Conversa online**, com o mesmo atalho, Ctrl+M. No MCP, `reuniao` continua funcionando.
+- **Gravações antigas:** a aba Vozes diz quantas gravações ainda faltam ouvir, quantas vozes a busca encontrou e quando todas já foram ouvidas.
+
 ## 0.1.1 (27/12/2026)
 
 - **Atualização pelo próprio app:** o app procura versões novas ao abrir e a cada 6 horas, e as baixa em segundo plano. Quando uma está pronta, clique em **Atualizar para…** no topo da janela: o app fecha, instala e abre de novo. Nada é instalado sem o seu clique.
