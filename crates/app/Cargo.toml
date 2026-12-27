@@ -11,3 +11,6 @@ ars-core = { path = "../core" }
 ars-mcp = { path = "../mcp" }
 async-channel = "2"
 gpui-kit = "1.1"
+
+[build-dependencies]
+embed-resource = "3"

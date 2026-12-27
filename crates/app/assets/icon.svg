@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- Um "A" cuja travessa é uma barra de voz. -->
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="#0c7a69"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="24">
+    <path d="M68 190 128 62l60 128" stroke="#fbfcfb"/>
+    <path d="M128 146v44" stroke="#8fe3d2"/>
+  </g>
+</svg>

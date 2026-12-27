@@ -364,6 +364,7 @@ dependencies = [
  "ars-core",
  "ars-mcp",
  "async-channel",
+ "embed-resource",
  "gpui-kit",
 ]
 
