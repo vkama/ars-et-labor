@@ -91,14 +91,14 @@ O app usa a sua conta por meio dos CLIs oficiais, já logados: `claude` (Claude)
 
 ## Servidor MCP
 
-O próprio executável do app, chamado com `mcp`, oferece as mesmas funções a qualquer cliente MCP, por stdio e sem abrir janela. O app não precisa estar aberto.
+Com ele, o Claude e o ChatGPT usam o app por você. Clique em **MCP**, no topo da janela, para ligar.
 
-```
-cargo build --release
-claude mcp add --scope user ars-et-labor -- "C:\caminho\ars-et-labor\target\release\ars-et-labor.exe" mcp
-```
+- **Ligar** já cadastra o app no Claude Code e no Codex, no Windows e no WSL. Se um deles estiver aberto, comece uma conversa nova. Se você mudar o app de pasta, desligue e ligue de novo.
+- **Ao lado do botão** aparece quem está conectado e o que está fazendo: "Claude Code: gravando".
+- **Desligar** vale na hora: uma gravação em andamento para e é salva, uma importação ou transcrição sendo refeita é cancelada, e as ferramentas passam a responder que o MCP está desligado. O cadastro fica, então ligar de novo não exige reconectar.
+- **Com o app fechado**, continua valendo a última posição do botão.
 
-No WSL, use o mesmo `.exe` pelo caminho `/mnt/c/...`. Em outros clientes, aponte para o executável, com o argumento `mcp`.
+Outros clientes MCP podem usar o mesmo executável, por stdio, com o argumento `mcp`.
 
 | Ferramenta | No app |
 | --- | --- |

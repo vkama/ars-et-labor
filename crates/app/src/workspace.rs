@@ -9,6 +9,7 @@ use ars_core::{
     project::{self, Project, Stage},
     speech::Engine,
 };
+use ars_mcp::{Client, Link};
 use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -16,6 +17,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         input::{InputEvent, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenuItem},
+        switch::Switch,
     },
     prelude::FluentBuilder as _,
     *,
@@ -122,6 +124,11 @@ pub struct Workspace {
     provider: Provider,
     /// Pasta do projeto sendo lapidado; o usuário pode abrir outro enquanto espera.
     polishing: Option<PathBuf>,
+    /// Botão do MCP e quem está conectado; os processos são dos clientes.
+    mcp_on: bool,
+    mcp_clients: Vec<Client>,
+    /// Cadastrando o app no Claude e no ChatGPT.
+    mcp_connecting: bool,
     notice: Option<String>,
     sidebar_open: bool,
     focus: FocusHandle,
@@ -172,12 +179,16 @@ impl Workspace {
             reviewer_pending: false,
             provider: Provider::Claude,
             polishing: None,
+            mcp_on: false,
+            mcp_clients: Vec::new(),
+            mcp_connecting: false,
             notice,
             sidebar_open: true,
             focus,
             _subscriptions: vec![edited, quitting, activated],
         };
         this.load_engine(cx);
+        this.watch_mcp(cx);
         this
     }
 
@@ -833,6 +844,64 @@ impl Workspace {
         cx.notify();
     }
 
+    // --- MCP --------------------------------------------------------------------------------
+
+    /// Acompanha o botão e as conexões, que mudam fora deste processo.
+    fn watch_mcp(&mut self, cx: &mut Context<Self>) {
+        let Ok(link) = Link::open() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            loop {
+                let link = link.clone();
+                let (on, clients) = cx
+                    .background_spawn(async move { (link.is_on(), link.clients()) })
+                    .await;
+                let updated = this.update(cx, |this, cx| {
+                    if (this.mcp_on, &this.mcp_clients) != (on, &clients) {
+                        this.mcp_on = on;
+                        this.mcp_clients = clients;
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Ligar também cadastra o app no Claude e no ChatGPT: um clique basta.
+    fn set_mcp(&mut self, on: bool, cx: &mut Context<Self>) {
+        let changed = Link::open().and_then(|link| link.set_on(on));
+        if self.report(changed, cx).is_none() {
+            return;
+        }
+        self.mcp_on = on;
+        self.notice = None;
+        cx.notify();
+        if !on || self.mcp_connecting {
+            return;
+        }
+        self.mcp_connecting = true;
+        let work = cx.background_spawn(async move {
+            Provider::ALL.map(|provider| (provider, provider.connect_mcp()))
+        });
+        cx.spawn(async move |this, cx| {
+            let results = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.mcp_connecting = false;
+                if this.mcp_on {
+                    this.notice = Some(mcp_notice(&results));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn copy(&mut self, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value().to_string();
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -862,8 +931,67 @@ impl Workspace {
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
                         .child("Ars et Labor"),
-                ),
+                )
+                .child(self.render_mcp(cx)),
         )
+    }
+
+    /// Liga e desliga o MCP e mostra quem está conectado.
+    fn render_mcp(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let connected = self.mcp_on && !self.mcp_clients.is_empty();
+        let status = match self.mcp_clients.as_slice() {
+            _ if !self.mcp_on => None,
+            [] if self.mcp_connecting => Some("Conectando…".into()),
+            [] => Some("Ninguém conectado".into()),
+            [client, others @ ..] => {
+                let mut text = match &client.doing {
+                    Some(doing) => format!("{}: {doing}", client.name),
+                    None => format!("{} conectado", client.name),
+                };
+                if !others.is_empty() {
+                    text += &format!(" +{}", others.len());
+                }
+                Some(text)
+            }
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .ml_4()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(
+                Switch::new("mcp")
+                    .small()
+                    .label("MCP")
+                    .checked(self.mcp_on)
+                    .tooltip(if self.mcp_on {
+                        "Desligar: o Claude e o ChatGPT deixam de usar o app"
+                    } else {
+                        "Ligar: o Claude e o ChatGPT passam a poder usar o app"
+                    })
+                    .on_change(cx.listener(|this, on: &bool, _, cx| this.set_mcp(*on, cx))),
+            )
+            .children(status.map(|status| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .size(px(7.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(if connected {
+                                theme.primary
+                            } else {
+                                theme.border
+                            }),
+                    )
+                    .child(status)
+            }))
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1441,5 +1569,53 @@ impl Render for Workspace {
                             .child(self.render_dock(cx)),
                     ),
             )
+    }
+}
+
+/// O que dizer depois de ligar o MCP.
+fn mcp_notice(results: &[(Provider, anyhow::Result<bool>)]) -> String {
+    let ready: Vec<_> = results
+        .iter()
+        .filter(|(_, result)| matches!(result, Ok(true)))
+        .map(|(provider, _)| provider.label())
+        .collect();
+    let mut notice = if ready.is_empty() {
+        "MCP ligado.".to_owned()
+    } else {
+        format!(
+            "MCP ligado para {}. Se já estiver aberto, comece uma conversa nova nele.",
+            ready.join(" e ")
+        )
+    };
+    let errors: Vec<_> = results
+        .iter()
+        .filter_map(|(_, result)| result.as_ref().err())
+        .collect();
+    for error in &errors {
+        notice += &format!(" Erro: {error:#}.");
+    }
+    if ready.is_empty() && errors.is_empty() {
+        notice += " Não encontrei o Claude Code nem o Codex neste computador; instale um deles e \
+                   ligue de novo.";
+    }
+    notice
+}
+
+#[cfg(test)]
+mod tests {
+    // Sem `*`: a GPUI tem o próprio `test`.
+    use super::{Provider, mcp_notice};
+
+    #[test]
+    fn the_mcp_notice_says_what_was_connected() {
+        let failed = || Err(anyhow::anyhow!("falhou"));
+        let notice = |claude, chatgpt| {
+            mcp_notice(&[(Provider::Claude, claude), (Provider::ChatGpt, chatgpt)])
+        };
+        assert!(notice(Ok(true), Ok(true)).contains("Claude e ChatGPT"));
+        assert!(notice(Ok(false), Ok(false)).contains("Não encontrei"));
+        let mixed = notice(Ok(true), failed());
+        assert!(mixed.contains("para Claude.") && mixed.contains("falhou"));
+        assert!(!notice(failed(), Ok(false)).contains("Não encontrei"));
     }
 }

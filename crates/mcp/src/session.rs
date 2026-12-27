@@ -455,7 +455,24 @@ impl Session {
         self.speech_outcome(limit)
     }
 
-    fn request_stop(&self) -> Result<()> {
+    /// O que está em andamento, em uma ou duas palavras, para a janela do app.
+    pub fn activity(&self) -> Option<&'static str> {
+        let state = self.lock();
+        match &state.speech {
+            Some(speech) => Some(match &speech.job {
+                Job::Recording { .. } => "gravando",
+                Job::Finishing => "revisando",
+                Job::Redo {
+                    import: Some(_), ..
+                } => "importando áudio",
+                Job::Redo { .. } => "refazendo a transcrição",
+            }),
+            None => state.polishing.as_ref().map(|_| "lapidando"),
+        }
+    }
+
+    /// Fecha o microfone, salvando o que foi dito, ou cancela o que estiver sendo refeito.
+    pub fn request_stop(&self) -> Result<()> {
         let mut state = self.lock();
         let Some(speech) = &mut state.speech else {
             bail!("não há gravação em andamento");

@@ -375,8 +375,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ars-core",
+ "dirs 6.0.0",
  "rmcp",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
 ]

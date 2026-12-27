@@ -30,6 +30,37 @@ enum Host {
     Wsl,
 }
 
+impl Host {
+    const ALL: [Host; 2] = [Host::Native, Host::Wsl];
+
+    /// Caminho de um arquivo deste sistema, como o CLI o enxerga.
+    fn path(self, path: &std::path::Path) -> Result<String> {
+        let path = path.to_str().context("o caminho do app não é texto")?;
+        match self {
+            Host::Native => Ok(path.to_owned()),
+            Host::Wsl => run(command(self, "wslpath", &["-a", &path.replace('\\', "/")])),
+        }
+    }
+}
+
+/// Nome do servidor MCP nos clientes.
+const MCP_NAME: &str = "ars-et-labor";
+
+fn run(mut command: Command) -> Result<String> {
+    let child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (ok, stdout, stderr) = communicate(child, "")?;
+    if !ok {
+        let details = format!("{stdout}\n{stderr}");
+        let line = details.lines().rev().find(|l| !l.trim().is_empty());
+        bail!("{}", line.unwrap_or("sem detalhes").trim().to_owned());
+    }
+    Ok(stdout.trim().to_owned())
+}
+
 impl Provider {
     pub const ALL: [Provider; 2] = [Provider::Claude, Provider::ChatGpt];
 
@@ -88,6 +119,45 @@ impl Provider {
         }
     }
 
+    fn is_installed(self, host: Host) -> bool {
+        (host == Host::Native || cfg!(windows))
+            && command(host, self.program(), &["--version"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+    }
+
+    /// Cadastra o servidor MCP deste executável no CLI, no Windows e no WSL, para todos os
+    /// projetos da pessoa. Devolve `false` se o CLI não estiver instalado.
+    pub fn connect_mcp(self) -> Result<bool> {
+        let exe = std::env::current_exe()?;
+        let mut found = false;
+        for host in Host::ALL
+            .into_iter()
+            .filter(|&host| self.is_installed(host))
+        {
+            found = true;
+            let exe = host.path(&exe)?;
+            if self == Provider::Claude {
+                // Ele não substitui um cadastro existente. Falha se não houver nenhum, e tudo bem.
+                let _ = self.run(host, &["mcp", "remove", "--scope", "user", MCP_NAME]);
+            }
+            let args: &[&str] = match self {
+                Provider::Claude => &["mcp", "add", "--scope", "user", MCP_NAME, "--", &exe, "mcp"],
+                Provider::ChatGpt => &["mcp", "add", MCP_NAME, "--", &exe, "mcp"],
+            };
+            self.run(host, args)
+                .with_context(|| format!("não foi possível conectar o {}", self.label()))?;
+        }
+        Ok(found)
+    }
+
+    fn run(self, host: Host, args: &[&str]) -> Result<String> {
+        run(command(host, self.program(), args))
+    }
+
     fn host(self) -> Option<Host> {
         static CLAUDE: OnceLock<Host> = OnceLock::new();
         static CHATGPT: OnceLock<Host> = OnceLock::new();
@@ -97,15 +167,7 @@ impl Provider {
         };
         // Só o sucesso fica guardado: o usuário pode instalar o CLI com o app aberto.
         if cell.get().is_none() {
-            let found = [Host::Native, Host::Wsl].into_iter().find(|&host| {
-                (host == Host::Native || cfg!(windows))
-                    && command(host, self.program(), &["--version"])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .is_ok_and(|s| s.success())
-            });
+            let found = Host::ALL.into_iter().find(|&host| self.is_installed(host));
             if let Some(host) = found {
                 let _ = cell.set(host);
             }
@@ -160,7 +222,10 @@ fn command(host: Host, program: &str, args: &[&str]) -> Command {
         }
         Host::Wsl => {
             // Shell de login, para o PATH do usuário incluir ~/.local/bin.
-            let quoted: Vec<String> = args.iter().map(|a| format!("'{a}'")).collect();
+            let quoted: Vec<String> = args
+                .iter()
+                .map(|a| format!("'{}'", a.replace('\'', r"'\''")))
+                .collect();
             let script = format!("cd /tmp && exec {program} {}", quoted.join(" "));
             let mut c = Command::new("wsl.exe");
             c.args(["-e", "bash", "-lc", &script]);
