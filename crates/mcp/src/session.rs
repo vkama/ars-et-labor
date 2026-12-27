@@ -7,11 +7,13 @@ use ars_core::{
     audio::{Recording, Reprocessing},
     draft::{Draft, append_background},
     llm::{self, Provider},
+    media::Source,
     models::{self, Progress},
     project::{self, Project, Stage},
     settings::Settings,
     speech::Engine,
     voices::{self, Heard},
+    youtube::Video,
 };
 use std::{
     collections::VecDeque,
@@ -30,7 +32,8 @@ const SAVE_EVERY: Duration = Duration::from_secs(5);
 const CLOSING: Duration = Duration::from_secs(600);
 
 pub struct Session {
-    root: PathBuf,
+    /// Fixa só nos testes: a pessoa pode trocar a pasta com o servidor aberto.
+    root: Option<PathBuf>,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -100,6 +103,8 @@ enum Job {
         /// Duração do áudio, quando conhecida.
         length: Option<f32>,
         background: String,
+        /// Fração já baixada, enquanto o áudio vem da internet.
+        fetching: Option<f32>,
         /// Fração do áudio já revisada.
         done: f32,
         cancelled: bool,
@@ -129,7 +134,7 @@ impl State {
 }
 
 impl Session {
-    pub fn new(root: PathBuf) -> Self {
+    pub fn new(root: Option<PathBuf>) -> Self {
         Self {
             root,
             state: Mutex::default(),
@@ -154,17 +159,21 @@ impl Session {
             .0
     }
 
+    fn root(&self) -> Result<PathBuf> {
+        self.root.clone().map_or_else(project::default_root, Ok)
+    }
+
     fn project(&self, id: &str) -> Result<Project> {
-        project::find(&self.root, id)
+        project::find(&self.root()?, id)
             .with_context(|| format!("projeto \"{id}\" não encontrado; veja `listar_projetos`"))
     }
 
     // --- Projetos ---------------------------------------------------------------------------
 
-    pub fn list(&self) -> String {
-        let projects = project::list(&self.root);
+    pub fn list(&self) -> Result<String> {
+        let projects = project::list(&self.root()?);
         if projects.is_empty() {
-            return "Nenhum projeto ainda. Use `gravar` para começar um.".into();
+            return Ok("Nenhum projeto ainda. Use `gravar` para começar um.".into());
         }
         let lines = projects.iter().map(|p| {
             let stages: Vec<_> = Stage::ALL
@@ -187,7 +196,7 @@ impl Session {
                 p.audios().len()
             )
         });
-        lines.collect::<Vec<_>>().join("\n")
+        Ok(lines.collect::<Vec<_>>().join("\n"))
     }
 
     pub fn read(&self, id: &str, stage: Option<Stage>) -> Result<String> {
@@ -330,7 +339,10 @@ impl Session {
         }
         state.ensure_idle()?;
         let setup = asked.over(existing.as_ref());
-        let project = existing.map_or_else(|| Project::create(&self.root, setup), Ok)?;
+        let project = existing.map_or_else(
+            || self.root().and_then(|root| Project::create(&root, setup)),
+            Ok,
+        )?;
         let base = project.read(Stage::Transcript)?;
         let (sink, events) = events();
         let recording = match Recording::start(project.next_audio(), setup, engine, sink) {
@@ -385,6 +397,7 @@ impl Session {
         let job = Job::Redo {
             job: Reprocessing::start(audios, setup, engine, sink)?,
             import: None,
+            fetching: None,
             length: Some(project.seconds()),
             background: String::new(),
             done: 0.0,
@@ -395,7 +408,7 @@ impl Session {
         self.speech_outcome(deadline.saturating_duration_since(Instant::now()))
     }
 
-    /// Transcreve arquivos de áudio, num projeto novo ou continuando um existente.
+    /// Transcreve arquivos de áudio ou vídeos do YouTube, num projeto novo ou continuando um existente.
     pub fn import(
         self: &Arc<Self>,
         id: Option<&str>,
@@ -411,7 +424,7 @@ impl Session {
         }
         let files = files
             .iter()
-            .map(|f| local_file(f))
+            .map(|f| source(f))
             .collect::<Result<Vec<_>>>()?;
         self.lock().ensure_idle()?;
         self.load_models();
@@ -432,7 +445,10 @@ impl Session {
         }
         state.ensure_idle()?;
         let setup = asked.over(existing.as_ref());
-        let project = existing.map_or_else(|| Project::create(&self.root, setup), Ok)?;
+        let project = existing.map_or_else(
+            || self.root().and_then(|root| Project::create(&root, setup)),
+            Ok,
+        )?;
         let base = project.read(Stage::Transcript)?;
         let file = project.import_file();
         let (sink, events) = events();
@@ -446,6 +462,7 @@ impl Session {
         let job = Job::Redo {
             job,
             import: Some(file),
+            fetching: None,
             length: None,
             background: String::new(),
             done: 0.0,
@@ -483,6 +500,10 @@ impl Session {
         let (kind, seconds, done) = match &speech.job {
             Job::Recording { started, .. } => (Kind::Recording, started.elapsed().as_secs(), 0.0),
             Job::Finishing => (Kind::Finishing, 0, 0.0),
+            Job::Redo {
+                fetching: Some(done),
+                ..
+            } => (Kind::Fetching, 0, *done),
             Job::Redo {
                 import: Some(_),
                 done,
@@ -642,6 +663,10 @@ impl Session {
                     cancelled: true, ..
                 } => format!("Cancelando em \"{id}\"."),
                 Job::Redo {
+                    fetching: Some(done),
+                    ..
+                } => format!("Baixando áudio para \"{id}\": {:.0}%.", done * 100.),
+                Job::Redo {
                     import: Some(_),
                     done,
                     ..
@@ -693,10 +718,7 @@ pub struct Asked {
 impl Asked {
     fn over(self, project: Option<&Project>) -> Setup {
         let base = project.map_or_else(
-            || Setup {
-                mode: Mode::default(),
-                language: Settings::load().unwrap_or_default().language,
-            },
+            || Settings::load().unwrap_or_default().setup(),
             Project::setup,
         );
         Setup {
@@ -708,6 +730,17 @@ impl Asked {
 
 /// Caminho absoluto como este sistema entende. No Windows, aceita também os do WSL, onde o
 /// cliente MCP pode estar rodando.
+/// Um link do YouTube ou um arquivo deste computador.
+fn source(from: &str) -> Result<Source> {
+    match Video::parse(from) {
+        Some(video) => Ok(Source::YouTube(video)),
+        None if from.trim().starts_with("http") => {
+            bail!("\"{from}\" não é o link de um vídeo do YouTube")
+        }
+        None => local_file(from).map(Source::File),
+    }
+}
+
 fn local_file(path: &str) -> Result<PathBuf> {
     let local = if cfg!(windows) && path.starts_with('/') {
         let output = Command::new("wsl.exe")
@@ -799,6 +832,11 @@ impl Speech {
                 } = &mut self.job
                 {
                     *done = (seconds / length.max(1.0)).min(1.0);
+                }
+            }
+            Event::Fetching(done) => {
+                if let Job::Redo { fetching, .. } = &mut self.job {
+                    *fetching = done;
                 }
             }
             Event::Length(seconds) => {
@@ -906,7 +944,7 @@ mod tests {
 
     fn session() -> (tempfile::TempDir, Arc<Session>) {
         let root = tempfile::tempdir().unwrap();
-        let session = Arc::new(Session::new(root.path().into()));
+        let session = Arc::new(Session::new(Some(root.path().into())));
         (root, session)
     }
 
@@ -930,7 +968,7 @@ mod tests {
     #[test]
     fn reads_and_writes_projects() {
         let (root, session) = session();
-        assert!(session.list().contains("Nenhum projeto"));
+        assert!(session.list().unwrap().contains("Nenhum projeto"));
         let id = Project::create(root.path(), Mode::Dictation).unwrap().id();
         assert!(session.read(&id, Some(Stage::Transcript)).is_err());
         session.write(&id, Stage::Transcript, "um").unwrap();
@@ -938,7 +976,7 @@ mod tests {
         assert_eq!(session.read(&id, Some(Stage::Transcript)).unwrap(), "dois");
         let backup = root.path().join(&id).join("transcricao.anterior.md");
         assert_eq!(std::fs::read_to_string(backup).unwrap(), "um");
-        assert!(session.list().contains(&id));
+        assert!(session.list().unwrap().contains(&id));
         assert!(session.read("../fora", None).is_err());
         assert!(session.stop(Duration::ZERO).is_err());
         assert!(
@@ -991,7 +1029,6 @@ mod tests {
         let setup = dictation.over(Some(&saved));
         assert_eq!(setup.mode, Mode::Dictation);
         assert_eq!(setup.language, Language::English);
-        assert_eq!(Asked::default().over(None).mode, Mode::Dictation);
     }
 
     #[test]
@@ -1002,12 +1039,17 @@ mod tests {
         assert!(local_file(file.to_str().unwrap()).is_err());
         std::fs::write(&file, "").unwrap();
         assert_eq!(local_file(file.to_str().unwrap()).unwrap(), file);
+        assert!(matches!(
+            source("https://youtu.be/AUk90dyOtjs"),
+            Ok(Source::YouTube(_))
+        ));
+        assert!(source("https://exemplo.com/fala.mp3").is_err());
         assert!(
             session
                 .import(None, &[], Asked::default(), Duration::ZERO, || false)
                 .is_err()
         );
-        assert!(session.list().contains("Nenhum projeto"));
+        assert!(session.list().unwrap().contains("Nenhum projeto"));
     }
 
     #[test]

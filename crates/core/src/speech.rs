@@ -129,6 +129,14 @@ impl Engine {
         self.reviewer.get().is_some()
     }
 
+    /// Palavras de um trecho que começa em `start` segundos, com horário. Só o modelo ao vivo
+    /// informa horários, então o texto pode diferir do revisado.
+    pub fn hear(&self, samples: &[f32], start: f32) -> Vec<Word> {
+        decode(&self.live, samples)
+            .map(|r| timed_words(&r, start))
+            .unwrap_or_default()
+    }
+
     /// Prévia de um trecho. Se o modelo ao vivo sair do idioma, marca `drifted` e passa a vez ao
     /// de revisão, que continua até `drifted` ser desmarcado. `None` se ele estiver ocupado.
     fn preview(&self, samples: &[f32], language: Language, drifted: &mut bool) -> Option<String> {

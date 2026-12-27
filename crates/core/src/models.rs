@@ -68,9 +68,9 @@ pub fn ensure_reviewer(dir: &Path, progress: impl Fn(Progress)) -> Result<PathBu
     ensure_archive(dir, "asr-models", REVIEWER, REVIEWER_SHA256, progress)
 }
 
-/// Impede que o app e o servidor MCP baixem os modelos ao mesmo tempo, um sobre o outro.
+/// Impede que o app e o servidor MCP baixem a mesma coisa ao mesmo tempo, um sobre o outro.
 /// Vale até o arquivo devolvido ser descartado.
-fn lock(dir: &Path) -> Result<File> {
+pub(crate) fn lock(dir: &Path) -> Result<File> {
     let file = File::create(dir.join("download.lock"))?;
     file.lock()?;
     Ok(file)
@@ -84,7 +84,7 @@ fn ensure_file(dir: &Path, release: &str, name: &str, sha256: &str) -> Result<Pa
     let _lock = lock(dir)?;
     if !target.exists() {
         let part = dir.join(format!("{name}.part"));
-        download(&format!("{release}/{name}"), sha256, &part, |_| {})?;
+        download(&format!("{BASE}/{release}/{name}"), sha256, &part, |_| {})?;
         fs::rename(part, &target)?;
     }
     Ok(target)
@@ -104,9 +104,8 @@ fn ensure_archive(
     let _lock = lock(dir)?;
     if !target.exists() {
         let part = dir.join(format!("{name}.part"));
-        download(&format!("{release}/{name}.tar.bz2"), sha256, &part, |f| {
-            progress(Progress::Downloading(f))
-        })?;
+        let url = format!("{BASE}/{release}/{name}.tar.bz2");
+        download(&url, sha256, &part, |f| progress(Progress::Downloading(f)))?;
         progress(Progress::Unpacking);
         // Descompacta ao lado e só então renomeia: a pasta final nunca fica pela metade.
         let unpacked = dir.join(format!("{name}.unpacking"));
@@ -122,10 +121,11 @@ fn ensure_archive(
     Ok(target)
 }
 
-fn download(name: &str, sha256: &str, to: &Path, progress: impl Fn(f32)) -> Result<()> {
-    let response = ureq::get(format!("{BASE}/{name}"))
+pub(crate) fn download(url: &str, sha256: &str, to: &Path, progress: impl Fn(f32)) -> Result<()> {
+    let name = url.rsplit('/').next().unwrap_or(url);
+    let response = ureq::get(url)
         .call()
-        .context("não foi possível baixar o modelo de fala (confira a internet)")?;
+        .with_context(|| format!("não foi possível baixar {name} (confira a internet)"))?;
     let total = response.body().content_length().unwrap_or(0).max(1);
     let mut body = response.into_body().into_reader();
     let mut file = File::create(to)?;

@@ -1,5 +1,8 @@
+mod cutting;
+mod listening;
 mod settings;
 mod voices;
+mod youtube;
 
 use crate::theme;
 use anyhow::Context as _;
@@ -8,6 +11,7 @@ use ars_core::{
     audio::{Recording, Reprocessing},
     draft::{Draft, append_background},
     llm::{self, Provider},
+    media::Source,
     models::{self, Progress},
     project::{self, Project, Stage},
     settings::Settings,
@@ -38,11 +42,15 @@ actions!(
     ars,
     [
         ToggleRecording,
+        RecordCall,
         Polish,
         Reprocess,
         Import,
         NewProject,
-        ToggleSidebar
+        ToggleSidebar,
+        TogglePlayback,
+        ListenAgain,
+        CutAudio
     ]
 );
 
@@ -51,24 +59,64 @@ const PAGE_WIDTH: Pixels = px(720.);
 
 pub fn bind_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    let [record, polish, redo, import, new, sidebar] =
-        ["cmd-r", "cmd-l", "cmd-shift-r", "cmd-o", "cmd-n", "cmd-b"];
+    let [
+        record,
+        call,
+        polish,
+        redo,
+        import,
+        new,
+        sidebar,
+        play,
+        again,
+        cut,
+    ] = [
+        "cmd-r",
+        "cmd-shift-m",
+        "cmd-l",
+        "cmd-shift-r",
+        "cmd-o",
+        "cmd-n",
+        "cmd-b",
+        "cmd-p",
+        "cmd-shift-p",
+        "cmd-shift-e",
+    ];
     #[cfg(not(target_os = "macos"))]
-    let [record, polish, redo, import, new, sidebar] = [
+    let [
+        record,
+        call,
+        polish,
+        redo,
+        import,
+        new,
+        sidebar,
+        play,
+        again,
+        cut,
+    ] = [
         "ctrl-r",
+        "ctrl-m",
         "ctrl-l",
         "ctrl-shift-r",
         "ctrl-o",
         "ctrl-n",
         "ctrl-b",
+        "ctrl-space",
+        "ctrl-shift-space",
+        "ctrl-shift-e",
     ];
     cx.bind_keys([
         KeyBinding::new(record, ToggleRecording, None),
+        KeyBinding::new(call, RecordCall, None),
         KeyBinding::new(polish, Polish, None),
         KeyBinding::new(redo, Reprocess, None),
         KeyBinding::new(import, Import, None),
         KeyBinding::new(new, NewProject, None),
         KeyBinding::new(sidebar, ToggleSidebar, None),
+        KeyBinding::new(play, TogglePlayback, None),
+        KeyBinding::new(again, ListenAgain, None),
+        KeyBinding::new(cut, CutAudio, None),
     ]);
 }
 
@@ -102,6 +150,8 @@ struct Redo {
     /// Duração do áudio, quando conhecida.
     length: Option<f32>,
     background: String,
+    /// Fração já baixada, enquanto o áudio vem da internet.
+    fetching: Option<f32>,
     /// Fração do áudio já revisada.
     done: f32,
     /// Cancelada ou com erro: o texto atual fica como está.
@@ -136,7 +186,11 @@ pub struct Workspace {
     page: Page,
     settings: Settings,
     accounts: settings::Accounts,
+    preferences: settings::Preferences,
     voices: voices::Voices,
+    listening: listening::Listening,
+    cutting: cutting::Cutting,
+    link: youtube::LinkField,
     /// Quem falou na gravação em andamento; só é guardado se ela terminar bem.
     heard: Vec<Heard>,
     /// Pasta do projeto sendo lapidado; o usuário pode abrir outro enquanto espera.
@@ -160,10 +214,13 @@ impl Workspace {
         let edited = cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.schedule_save(cx);
+                this.listening.text_changed();
             }
         });
+        let selected = cx.observe(&editor, |this, _, cx| this.selection_changed(cx));
         let quitting = cx.on_app_quit(|this, cx| {
             this.flush(cx);
+            this.save_preferences(cx);
             async {}
         });
         let activated = cx.observe_window_activation(window, |this, window, cx| {
@@ -186,10 +243,7 @@ impl Workspace {
             root,
             current: None,
             stage: Stage::Transcript,
-            new_setup: Setup {
-                language: settings.language,
-                ..Setup::default()
-            },
+            new_setup: settings.setup(),
             editor,
             unsaved: false,
             on_disk: String::new(),
@@ -204,9 +258,13 @@ impl Workspace {
             reviewer: None,
             reviewer_pending: false,
             page: Page::Projects,
-            settings,
             accounts: settings::Accounts::new(window, cx),
+            preferences: settings::Preferences::new(&settings, window, cx),
+            settings,
             voices: voices::Voices::new(window, cx),
+            listening: listening::Listening::new(window, cx),
+            cutting: cutting::Cutting::new(window, cx),
+            link: youtube::LinkField::new(window, cx),
             heard: Vec::new(),
             polishing: None,
             mcp_on: false,
@@ -216,7 +274,7 @@ impl Workspace {
             notice,
             sidebar_open: true,
             focus,
-            _subscriptions: vec![edited, quitting, activated],
+            _subscriptions: vec![edited, selected, quitting, activated],
         };
         let held = Link::open().and_then(|link| link.hold_window());
         this._mcp_window = this.report(held.context("o MCP não vai funcionar"), cx);
@@ -402,6 +460,7 @@ impl Workspace {
         self.on_disk = text.clone();
         self.editor
             .update(cx, |editor, cx| editor.set_value(text, window, cx));
+        self.sync_listening(window, cx);
         cx.notify();
     }
 
@@ -497,7 +556,7 @@ impl Workspace {
             Phase::Recording { recording, .. } => recording.stop(),
             Phase::Ready => {
                 self.phase = Phase::Ready;
-                let started = self.start_recording(window, cx);
+                let started = self.start_recording(false, window, cx);
                 self.report(started, cx);
             }
             Phase::Unavailable => self.load_engine(cx),
@@ -511,8 +570,19 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Grava o microfone e o som do computador. É sempre um projeto novo: a reunião começa sem
+    /// depender do que está aberto na tela.
+    fn record_call(&mut self, _: &RecordCall, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.phase, Phase::Ready) && self.watching().is_none() {
+            let started = self.start_recording(true, window, cx);
+            self.report(started, cx);
+            cx.notify();
+        }
+    }
+
     fn start_recording(
         &mut self,
+        call: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
@@ -522,22 +592,30 @@ impl Workspace {
         self.notice = None;
         self.flush(cx);
         let project = match &self.current {
-            Some(project) => project.clone(),
-            None => Project::create(&self.root, self.new_setup)?,
+            Some(project) if !call => project.clone(),
+            None if !call => Project::create(&self.root, self.new_setup)?,
+            _ => {
+                let language = self.setup().language;
+                let mode = Mode::Meeting;
+                Project::create(&self.root, Setup { mode, language })?
+            }
         };
         let text = project.read(Stage::Transcript)?;
 
         let (tx, rx) = async_channel::unbounded();
         let sink = Arc::new(move |event| drop(tx.try_send(event)));
-        let recording = match Recording::start(project.next_audio(), project.setup(), engine, sink)
-        {
+        let start = match call {
+            true => Recording::start_call,
+            false => Recording::start,
+        };
+        let recording = match start(project.next_audio(), project.setup(), engine, sink) {
             Ok(recording) => recording,
             Err(error) => {
                 project.remove_if_empty();
                 return Err(error);
             }
         };
-        if self.current.is_none() {
+        if call || self.current.is_none() {
             self.projects.insert(0, project.clone());
         }
         self.show(Some(project), Stage::Transcript, window, cx);
@@ -558,6 +636,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.page = Page::Projects;
+        self.stop_listening(window, cx);
         self.heard.clear();
         self.live = Draft::new(base);
         self.live_partial.clear();
@@ -607,6 +686,7 @@ impl Workspace {
         self.phase = Phase::Reprocessing(Redo {
             job,
             import: None,
+            fetching: None,
             length: self.current.as_ref().map(Project::seconds),
             background: String::new(),
             done: 0.0,
@@ -633,22 +713,26 @@ impl Workspace {
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 if let Some(Some(paths)) = this.report(chosen, cx) {
-                    this.import(paths, window, cx);
+                    this.import(paths.into_iter().map(Source::File).collect(), window, cx);
                 }
             });
         })
         .detach();
     }
 
-    fn import(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_busy() || paths.is_empty() {
+    fn can_import(&self) -> bool {
+        matches!(self.phase, Phase::Ready) && !self.reviewer_pending
+    }
+
+    fn import(&mut self, sources: Vec<Source>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_busy() || sources.is_empty() {
             return;
         }
-        if !matches!(self.phase, Phase::Ready) || self.reviewer_pending {
+        if !self.can_import() {
             self.notice = Some("Os modelos de fala ainda não estão prontos para importar.".into());
         } else {
             self.notice = None;
-            let started = self.start_import(paths, window, cx);
+            let started = self.start_import(sources, window, cx);
             self.report(started, cx);
         }
         cx.notify();
@@ -656,7 +740,7 @@ impl Workspace {
 
     fn start_import(
         &mut self,
-        paths: Vec<PathBuf>,
+        sources: Vec<Source>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
@@ -672,7 +756,7 @@ impl Workspace {
         let file = project.import_file();
         let (tx, rx) = async_channel::unbounded();
         let sink = Arc::new(move |event| drop(tx.try_send(event)));
-        let job = match Reprocessing::import(paths, &file, project.setup(), engine, sink) {
+        let job = match Reprocessing::import(sources, &file, project.setup(), engine, sink) {
             Ok(job) => job,
             Err(error) => {
                 project.discard_import(&file);
@@ -686,6 +770,7 @@ impl Workspace {
         self.phase = Phase::Reprocessing(Redo {
             job,
             import: Some(file),
+            fetching: None,
             length: None,
             background: String::new(),
             done: 0.0,
@@ -791,6 +876,11 @@ impl Workspace {
                     redo.done = (seconds / length.max(1.0)).min(1.0);
                 }
             }
+            Event::Fetching(done) => {
+                if let Phase::Reprocessing(redo) = &mut self.phase {
+                    redo.fetching = done;
+                }
+            }
             Event::Length(seconds) => {
                 if let Phase::Reprocessing(redo) = &mut self.phase {
                     redo.length = Some(seconds);
@@ -827,6 +917,8 @@ impl Workspace {
                     self.show(Some(project), Stage::Transcript, window, cx);
                     return;
                 }
+                // Um aviso aqui é de erro na gravação; lapidar o apagaria da tela.
+                let failed = self.notice.is_some();
                 self.update_project(project.dir(), cx, |p| p.add_seconds(seconds));
                 self.remember_voices(&project, false, cx);
                 let text = self.live.text();
@@ -843,6 +935,9 @@ impl Workspace {
                 }
                 let project = self.current.clone();
                 self.show(project, Stage::Transcript, window, cx);
+                if self.settings.polish_on_stop && !self.live.is_silent() && !failed {
+                    self.polish(&Polish, window, cx);
+                }
             }
         }
         cx.notify();
@@ -1424,9 +1519,13 @@ impl Workspace {
                 None => (self.live.text(), &self.live_partial),
             };
             let waiting = match (watching.map(|live| live.kind), &self.phase) {
+                (Some(Kind::Fetching), _) => "Baixando o áudio do YouTube…",
                 (Some(Kind::Importing), _) => "Ouvindo o áudio…",
                 (Some(Kind::Reprocessing), _) => "Ouvindo a gravação de novo…",
                 (Some(_), _) => "Ouvindo…",
+                (None, Phase::Reprocessing(redo)) if redo.fetching.is_some() => {
+                    "Baixando o áudio do YouTube…"
+                }
                 (None, Phase::Reprocessing(redo)) if redo.import.is_some() => "Ouvindo o áudio…",
                 (None, Phase::Reprocessing(_)) => "Ouvindo a gravação de novo…",
                 _ => "Ouvindo…",
@@ -1478,14 +1577,31 @@ impl Workspace {
                 .flex_1()
                 .min_h_0()
                 .mx(px(-10.)) // desconta o recuo interno do Textarea e alinha com o título
+                .on_scroll(cx.listener(|this, _, _, _| this.listening.stop_following()))
+                .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.selecting(event.button == MouseButton::Left, cx);
+                }))
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.selecting(false, cx)),
+                )
+                .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.selecting(false, cx);
+                    if event.button == MouseButton::Left {
+                        // Depois que o editor puser o cursor no lugar.
+                        cx.defer_in(window, Self::listen_from_cursor);
+                    }
+                }))
                 .child(
                     Textarea::new(&self.editor)
                         .appearance(false)
                         .bordered(false)
                         .h(relative(1.))
                         .text_lg()
-                        .line_height(relative(1.7)),
+                        .line_height(relative(1.7))
+                        .context_menu(self.text_menu()),
                 )
+                .children(self.render_cut(cx))
                 .into_any_element()
         };
 
@@ -1503,6 +1619,7 @@ impl Workspace {
             .child(self.render_header(project, cx))
             .when(!self.is_busy(), |d| {
                 d.child(self.render_recognized(project, cx))
+                    .children(self.render_player(project, cx))
             })
             .child(body)
             .into_any_element()
@@ -1689,12 +1806,12 @@ impl Workspace {
             Phase::Finishing => "Revisando…".into(),
             Phase::Reprocessing(redo) if redo.abandoned => "Cancelando…".into(),
             Phase::Reprocessing(redo) => {
-                let doing = if redo.import.is_some() {
-                    "Importando"
-                } else {
-                    "Refazendo"
+                let (doing, done) = match redo.fetching {
+                    Some(done) => ("Baixando", done),
+                    None if redo.import.is_some() => ("Importando", redo.done),
+                    None => ("Refazendo", redo.done),
                 };
-                format!("{doing} {:.0}%", redo.done * 100.)
+                format!("{doing} {:.0}%", done * 100.)
             }
         };
         // O microfone é do cliente MCP; daqui, dá para acompanhar.
@@ -1708,6 +1825,7 @@ impl Workspace {
                     Kind::Recording => {
                         format!("{:02}:{:02}", live.seconds / 60, live.seconds % 60)
                     }
+                    Kind::Fetching => format!("Baixando {:.0}%", live.done * 100.),
                     Kind::Importing => format!("Importando {:.0}%", live.done * 100.),
                     Kind::Reprocessing => format!("Refazendo {:.0}%", live.done * 100.),
                     Kind::Finishing | Kind::Polishing => "Revisando…".into(),
@@ -1778,6 +1896,21 @@ impl Workspace {
                     )
                     .when(!self.is_busy(), |dock| {
                         dock.child(
+                            Button::new("call")
+                                .ghost()
+                                .small()
+                                .icon(gpui_kit::assets::IconName::Headset)
+                                .when(self.current.is_none(), |b| b.label("Reunião online"))
+                                .tooltip(
+                                    "Gravar uma reunião do Zoom, do Meet ou de qualquer programa: \
+                                     o som do computador e o seu microfone (Ctrl+M)",
+                                )
+                                .disabled(!matches!(self.phase, Phase::Ready))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.record_call(&RecordCall, window, cx)
+                                })),
+                        )
+                        .child(
                             Button::new("import")
                                 .ghost()
                                 .small()
@@ -1787,13 +1920,12 @@ impl Workspace {
                                 } else {
                                     "Importar áudios (Ctrl+O)"
                                 })
-                                .disabled(
-                                    !matches!(self.phase, Phase::Ready) || self.reviewer_pending,
-                                )
+                                .disabled(!self.can_import())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.choose_import(&Import, window, cx)
                                 })),
                         )
+                        .child(self.render_link(cx))
                     })
                     .when(self.current.is_some() && !self.is_busy(), |dock| {
                         dock.child(div().w(px(1.)).h_6().bg(theme.border))
@@ -1820,12 +1952,17 @@ impl Render for Workspace {
         div()
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::toggle_recording))
+            .on_action(cx.listener(Self::record_call))
             .on_action(cx.listener(Self::polish))
             .on_action(cx.listener(Self::reprocess))
             .on_action(cx.listener(Self::choose_import))
+            .on_action(cx.listener(Self::toggle_playback))
+            .on_action(cx.listener(Self::listen_again))
+            .on_action(cx.listener(Self::cut_audio))
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().accent))
             .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
-                this.import(dropped.paths().to_vec(), window, cx)
+                let files = dropped.paths().iter().cloned().map(Source::File);
+                this.import(files.collect(), window, cx)
             }))
             .on_action(cx.listener(Self::new_project))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {

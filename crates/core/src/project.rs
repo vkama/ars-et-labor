@@ -4,13 +4,14 @@
 //! Documentos/Ars et Labor/2026-12-25 14h12m07/
 //!   projeto.json      título, data, duração, modo e idioma
 //!   audio.aac         gravação original (audio-2.aac, ... se continuar depois)
+//!   audio.tempos.json quando cada palavra é dita, criado ao ouvir (audio-2.tempos.json, ...)
 //!   transcricao.md    o que foi dito
 //!   lapidado.md       versão corrigida pela LLM
 //!   *.anterior.md     versões guardadas antes de refazer uma etapa
 //!   ao-fundo.md       conversas próximas, separadas da transcrição
 //! ```
 
-use crate::{Language, Mode, Setup, write_atomic};
+use crate::{Language, Mode, Setup, settings::Settings, write_atomic};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -70,6 +71,14 @@ pub fn default_root() -> Result<PathBuf> {
     if let Some(root) = std::env::var_os("ARS_ET_LABOR_HOME") {
         return Ok(root.into());
     }
+    if let Some(folder) = Settings::load().unwrap_or_default().folder {
+        return Ok(folder);
+    }
+    usual_root()
+}
+
+/// A pasta dos projetos quando a pessoa não escolheu outra.
+pub fn usual_root() -> Result<PathBuf> {
     let base = dirs::document_dir().or_else(dirs::home_dir);
     Ok(base
         .context("pasta Documentos não encontrada")?

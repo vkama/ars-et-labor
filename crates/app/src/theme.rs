@@ -1,7 +1,8 @@
 //! Identidade visual. Tudo na interface usa as cores do tema, então mudar aqui muda o app todo.
 
+use ars_core::settings::Appearance;
 use gpui_kit::{
-    component::{ActiveTheme as _, Theme},
+    component::{ActiveTheme as _, Theme, ThemeMode},
     *,
 };
 
@@ -10,8 +11,24 @@ pub fn recording() -> Hsla {
     rgb(0xe5484d).into()
 }
 
+struct Chosen(Appearance);
+
+impl Global for Chosen {}
+
+pub fn choose(appearance: Appearance, window: &mut Window, cx: &mut App) {
+    cx.set_global(Chosen(appearance));
+    apply(window, cx);
+}
+
 pub fn apply(window: &mut Window, cx: &mut App) {
-    Theme::sync_system_appearance(Some(window), cx);
+    let chosen = cx
+        .try_global::<Chosen>()
+        .map_or(Appearance::System, |c| c.0);
+    match chosen {
+        Appearance::System => Theme::sync_system_appearance(Some(window), cx),
+        Appearance::Light => Theme::change(ThemeMode::Light, Some(window), cx),
+        Appearance::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
+    }
     let dark = cx.theme().is_dark();
     let pick = |light: u32, night: u32| -> Hsla { rgb(if dark { night } else { light }).into() };
 

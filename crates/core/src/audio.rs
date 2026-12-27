@@ -6,10 +6,13 @@
 
 use crate::{
     Event, Setup, Sink,
+    call::{self, Computer},
     conversation::{self, Spoken},
-    media,
+    media::{self, Source},
+    settings::{Microphone, Settings},
     speech::{Block, Engine, Live, RATE, Review},
     voices::Heard,
+    youtube::{self, Video},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use cpal::{
@@ -52,14 +55,48 @@ enum Signal {
 const REOPEN_LIMIT: Duration = Duration::from_secs(5);
 
 impl Recording {
-    /// Abre o microfone padrão e grava em `path`. Se o padrão mudar, continua no novo.
+    /// Abre o microfone das configurações, ou o padrão, e grava em `path`. Se ele for
+    /// desconectado, continua no padrão.
     pub fn start(path: PathBuf, setup: Setup, engine: Arc<Engine>, sink: Sink) -> Result<Self> {
+        Self::open(path, setup, engine, sink, false)
+    }
+
+    /// Como [`start`](Self::start), mas junta ao microfone o som que sai do computador, para
+    /// gravar uma reunião online em qualquer programa.
+    pub fn start_call(
+        path: PathBuf,
+        setup: Setup,
+        engine: Arc<Engine>,
+        sink: Sink,
+    ) -> Result<Self> {
+        Self::open(path, setup, engine, sink, true)
+    }
+
+    fn open(
+        path: PathBuf,
+        setup: Setup,
+        engine: Arc<Engine>,
+        sink: Sink,
+        call: bool,
+    ) -> Result<Self> {
         let (signals, received) = channel();
         let (ready_tx, ready) = channel();
-        let (audio_tx, audio) = channel();
+        let (audio_tx, mut audio) = channel();
+        let mut computer = None;
+        if call {
+            let (sound_tx, sound) = channel();
+            let errors = sink.clone();
+            computer = Some(Computer::open(sound_tx, move |error| {
+                errors(Event::Error(format!("som do computador: {error:#}")));
+            })?);
+            let (mixed_tx, mixed) = channel();
+            let microphone = std::mem::replace(&mut audio, mixed);
+            thread::spawn(move || call::mix([microphone, sound], &mixed_tx));
+        }
         let (lost, errors) = (signals.clone(), sink.clone());
         // O `Stream` não pode mudar de thread em todas as plataformas, então vive nesta.
         thread::spawn(move || {
+            let _computer = computer; // ouvido até o microfone fechar
             let open = |id, rate| {
                 let (lost, errors) = (lost.clone(), errors.clone());
                 open_microphone(rate, audio_tx.clone(), move |error| match error.kind() {
@@ -70,7 +107,7 @@ impl Recording {
                     _ => errors(Event::Error(format!("microfone: {error}"))),
                 })
             };
-            let (stream, rate) = match open(0, None) {
+            let (stream, rate) = match open(0, call.then_some(call::RATE)) {
                 Ok(opened) => opened,
                 Err(error) => {
                     let _ = ready_tx.send(Err(error));
@@ -182,10 +219,10 @@ impl Reprocessing {
         Ok(Self { cancelled })
     }
 
-    /// Transcreve arquivos de fora do app, em ordem, juntando-os em `into`, como se fossem uma
+    /// Transcreve áudios de fora do app, em ordem, juntando-os em `into`, como se fossem uma
     /// gravação só. Depois do [`Event::Done`], quem chamou decide se `into` fica.
     pub fn import(
-        paths: Vec<PathBuf>,
+        sources: Vec<Source>,
         into: &Path,
         setup: Setup,
         engine: Arc<Engine>,
@@ -207,15 +244,19 @@ impl Reprocessing {
         let stop = cancelled.clone();
         thread::spawn(move || {
             let mut samples = 0;
-            for (i, path) in paths.iter().enumerate() {
+            for (i, source) in sources.iter().enumerate() {
                 if i > 0 {
                     // Separa os arquivos em parágrafos diferentes.
                     let _ = audio_tx.send(vec![0.0; 3 * rate as usize]);
                 }
-                let read = media::read(path, |block| {
+                let mut each = |block: Vec<f32>| {
                     samples += block.len();
                     audio_tx.send(block).is_ok() && !stop.load(Ordering::Relaxed)
-                });
+                };
+                let read = match source {
+                    Source::File(path) => media::read(path, &mut each),
+                    Source::YouTube(video) => read_youtube(video, &sink, &stop, &mut each),
+                };
                 if let Err(error) = read {
                     sink(Event::Error(format!("{error:#}")));
                     stop.store(true, Ordering::Relaxed);
@@ -231,6 +272,21 @@ impl Reprocessing {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
+}
+
+/// Baixa o áudio para uma pasta provisória e o entrega como [`media::read`].
+fn read_youtube(
+    video: &Video,
+    sink: &Sink,
+    stop: &AtomicBool,
+    each: impl FnMut(Vec<f32>) -> bool,
+) -> Result<()> {
+    let dir = tempfile::tempdir().context("não foi possível criar a pasta provisória")?;
+    let progress = |done| sink(Event::Fetching(Some(done)));
+    progress(0.0);
+    let file = youtube::fetch(video, dir.path(), progress, || stop.load(Ordering::Relaxed))?;
+    sink(Event::Fetching(None));
+    file.map_or(Ok(()), |file| media::read(&file, each))
 }
 
 /// Entrega o arquivo em trechos mono a 16 kHz, até o fim ou até `each` devolver `false`.
@@ -292,14 +348,34 @@ fn read_aac(path: &Path, mut each: impl FnMut(Vec<f32>) -> bool) -> Result<()> {
     }
 }
 
-/// Abre o microfone padrão do momento e entrega mono na taxa `rate` ou, sem ela, na do aparelho.
+/// Microfones conectados agora.
+pub fn microphones() -> Result<Vec<Microphone>> {
+    let devices = cpal::default_host()
+        .input_devices()
+        .context("não foi possível listar os microfones")?;
+    let describe = |device: cpal::Device| {
+        Some(Microphone {
+            id: device.id().ok()?.to_string(),
+            name: device.description().ok()?.name().to_owned(),
+        })
+    };
+    Ok(devices.filter_map(describe).collect())
+}
+
+/// Abre o microfone escolhido, ou o padrão do momento, e entrega mono na taxa `rate` ou, sem
+/// ela, na do aparelho.
 fn open_microphone(
     rate: Option<u32>,
     audio: Sender<Vec<f32>>,
     failed: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<(cpal::Stream, u32)> {
-    let device = cpal::default_host()
-        .default_input_device()
+    let host = cpal::default_host();
+    // O escolhido pode estar desconectado: gravar com o padrão é melhor que não gravar.
+    let chosen = Settings::load().unwrap_or_default().microphone;
+    let device = chosen
+        .and_then(|microphone| host.device_by_id(&microphone.id.parse().ok()?))
+        .filter(|device| device.supports_input())
+        .or_else(|| host.default_input_device())
         .context("nenhum microfone encontrado")?;
     let config = device
         .default_input_config()
@@ -624,7 +700,7 @@ fn level(block: &[f32]) -> f32 {
 }
 
 /// AAC-LC em ADTS: cada quadro é independente, então uma queda não corrompe o que já foi salvo.
-struct AacWriter {
+pub(crate) struct AacWriter {
     encoder: Encoder,
     resampler: Option<LinearResampler>,
     file: BufWriter<File>,
@@ -632,7 +708,7 @@ struct AacWriter {
 }
 
 impl AacWriter {
-    fn create(path: &Path, rate: u32) -> Result<Self> {
+    pub(crate) fn create(path: &Path, rate: u32) -> Result<Self> {
         let supported = AAC_RATES.contains(&rate);
         let aac_rate = if supported { rate } else { 48_000 };
         let resampler = (!supported)
@@ -654,7 +730,14 @@ impl AacWriter {
         })
     }
 
-    fn write(&mut self, samples: &[f32]) -> Result<()> {
+    /// Amostras que saem antes da primeira que entrou.
+    pub(crate) fn delay(&self) -> Result<usize> {
+        let info = self.encoder.info();
+        let info = info.map_err(|e| anyhow!("codificador AAC: {e:?}"))?;
+        Ok(info.nDelay as usize)
+    }
+
+    pub(crate) fn write(&mut self, samples: &[f32]) -> Result<()> {
         let pcm: Vec<i16> = match &self.resampler {
             Some(r) => r.resample(samples, false),
             None => samples.to_vec(),
@@ -677,7 +760,7 @@ impl AacWriter {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<()> {
+    pub(crate) fn finish(mut self) -> Result<()> {
         // O codificador segura alguns quadros; silêncio empurra o fim da fala para o arquivo.
         self.write(&[0.0; 4096])?;
         self.file.flush()?;

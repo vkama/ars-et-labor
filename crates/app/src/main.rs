@@ -30,7 +30,8 @@ fn main() -> anyhow::Result<()> {
             };
             gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("Ars et Labor");
-                theme::apply(window, cx);
+                let settings = ars_core::settings::Settings::load().unwrap_or_default();
+                theme::choose(settings.appearance, window, cx);
                 window.observe_window_appearance(theme::apply).detach();
                 cx.new(|cx| Workspace::new(window, cx))
             })

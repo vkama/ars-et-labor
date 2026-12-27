@@ -38,6 +38,14 @@ impl Voices {
         }
     }
 
+    pub(super) fn stop(&mut self) {
+        self.playing = None;
+    }
+
+    pub(super) fn is_scanning(&self) -> bool {
+        self.scanning.is_some()
+    }
+
     fn selected(&self) -> Option<&Voice> {
         self.all.iter().find(|v| Some(v.id) == self.selected)
     }
@@ -122,7 +130,9 @@ impl Workspace {
 
     fn title_of(&self, project: &str) -> String {
         let found = self.projects.iter().find(|p| p.id() == project);
-        found.map_or("Projeto apagado".into(), |p| p.title().to_owned())
+        found.map_or("Projeto de outra pasta ou apagado".into(), |p| {
+            p.title().to_owned()
+        })
     }
 
     /// Troca a marcação da voz pelo nome dela, nos textos em que ela aparece.
@@ -139,8 +149,7 @@ impl Workspace {
             };
             let project = self.projects.iter().find(|p| p.id() == appearance.project);
             let Some(project) = project.cloned() else {
-                self.change_voices(cx, |library| library.settle(id));
-                continue;
+                continue; // apagado, ou em outra pasta de projetos
             };
             if self.is_working_on(&project) {
                 self.notice = Some(format!(
@@ -189,6 +198,7 @@ impl Workspace {
         let Some(library) = &self.voices.library else {
             return;
         };
+        self.listening.pause();
         let started = Playback::start(&library.sample(appearance));
         let Some(playback) = self.report(started, cx) else {
             return;
@@ -255,6 +265,7 @@ impl Workspace {
         }
         self.notice = None;
         let total = projects.len();
+        let how = self.settings.recognition;
         self.voices.scanning = Some((0, total));
         cx.spawn(async move |this, cx| {
             let mut failed = None;
@@ -263,7 +274,7 @@ impl Workspace {
                 let heard = cx
                     .background_spawn(async move {
                         let heard = audio::listen_for_voices(&project.audios(), &engine)?;
-                        library.record(&project.id(), &heard, false)
+                        library.record(&project.id(), &heard, false, how)
                     })
                     .await;
                 failed = failed.or(heard.err());
@@ -495,7 +506,11 @@ impl Workspace {
     fn render_voice(&self, voice: &Voice, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
         let id = voice.id;
-        let outdated: Vec<u32> = voice.outdated().map(|a| a.id).collect();
+        let outdated: Vec<u32> = voice
+            .outdated()
+            .filter(|a| self.projects.iter().any(|p| p.id() == a.project))
+            .map(|a| a.id)
+            .collect();
         let typed = self.voices.name.read(cx).value().trim().to_lowercase();
         let taken = self.voices.all.iter().any(|other| {
             let name = other.name.as_ref().map(|n| n.to_lowercase());

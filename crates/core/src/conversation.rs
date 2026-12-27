@@ -142,16 +142,6 @@ fn align(words: &[&str], heard: &[Word]) -> Vec<f32> {
     };
     let a: Vec<String> = words.iter().map(|w| normalized(w)).collect();
     let b: Vec<String> = heard.iter().map(|w| normalized(&w.text)).collect();
-    let mut common = vec![vec![0u32; b.len() + 1]; a.len() + 1];
-    for i in (0..a.len()).rev() {
-        for j in (0..b.len()).rev() {
-            common[i][j] = if a[i] == b[j] {
-                common[i + 1][j + 1] + 1
-            } else {
-                common[i + 1][j].max(common[i][j + 1])
-            };
-        }
-    }
     let mut times = Vec::with_capacity(a.len());
     // Âncora anterior: posição (contada a partir de 1) e horário.
     let mut anchor = (0, first.at);
@@ -162,20 +152,39 @@ fn align(words: &[&str], heard: &[Word]) -> Vec<f32> {
         }
         anchor = (position, at);
     };
+    for (i, j) in common(&a, &b) {
+        fill(&mut times, i + 1, heard[j].at);
+        times.push(heard[j].at);
+    }
+    fill(&mut times, a.len() + 1, last.at);
+    times
+}
+
+/// Maior subsequência comum: pares de posições iguais, em ordem.
+pub fn common<T: PartialEq>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
+    let mut length = vec![vec![0u32; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            length[i][j] = if a[i] == b[j] {
+                length[i + 1][j + 1] + 1
+            } else {
+                length[i + 1][j].max(length[i][j + 1])
+            };
+        }
+    }
+    let mut pairs = Vec::new();
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
         if a[i] == b[j] {
-            fill(&mut times, i + 1, heard[j].at);
-            times.push(heard[j].at);
+            pairs.push((i, j));
             (i, j) = (i + 1, j + 1);
-        } else if common[i + 1][j] >= common[i][j + 1] {
+        } else if length[i + 1][j] >= length[i][j + 1] {
             i += 1;
         } else {
             j += 1;
         }
     }
-    fill(&mut times, a.len() + 1, last.at);
-    times
+    pairs
 }
 
 #[cfg(test)]

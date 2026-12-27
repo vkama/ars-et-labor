@@ -22,13 +22,46 @@ use std::{
 };
 
 const RATE: usize = crate::speech::RATE as usize;
-/// Semelhança média, de −1 a 1, para duas gravações serem da mesma pessoa. Mais exigente que ao
-/// separar uma conversa: aqui há muito mais gente para confundir.
-const SAME_VOICE: f32 = 0.5;
 /// Quem falou menos que isso não descreve bem a própria voz.
 const MIN_SECONDS: f32 = 3.0;
 /// Trecho guardado para ouvir.
 pub const SAMPLE_SECONDS: usize = 8;
+
+/// Quanto duas vozes precisam se parecer para o app dizer que são da mesma pessoa.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recognition {
+    Cautious,
+    #[default]
+    Balanced,
+    Bold,
+}
+
+impl Recognition {
+    pub const ALL: [Recognition; 3] = [
+        Recognition::Cautious,
+        Recognition::Balanced,
+        Recognition::Bold,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Recognition::Cautious => "Cauteloso",
+            Recognition::Balanced => "Equilibrado",
+            Recognition::Bold => "Ousado",
+        }
+    }
+
+    /// Semelhança média mínima, de −1 a 1. Sempre mais exigente que ao separar uma conversa:
+    /// aqui há muito mais gente para confundir.
+    fn threshold(self) -> f32 {
+        match self {
+            Recognition::Cautious => 0.6,
+            Recognition::Balanced => 0.5,
+            Recognition::Bold => 0.4,
+        }
+    }
+}
 
 /// Uma pessoa ouvida numa gravação.
 #[derive(Debug, Clone, PartialEq)]
@@ -170,14 +203,14 @@ impl Data {
     }
 
     /// Voz de cada pessoa de uma gravação. Duas pessoas da mesma conversa nunca são a mesma voz.
-    fn matches(&self, heard: &[Heard]) -> Vec<Option<u32>> {
+    fn matches(&self, heard: &[Heard], how: Recognition) -> Vec<Option<u32>> {
         let mut pairs: Vec<(f32, usize, u32)> = Vec::new();
         for (i, person) in heard.iter().enumerate() {
             for voice in &self.voices {
                 pairs.push((voice.likeness(&person.embedding), i, voice.id));
             }
         }
-        pairs.retain(|(score, ..)| *score >= SAME_VOICE);
+        pairs.retain(|(score, ..)| *score >= how.threshold());
         pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut found = vec![None; heard.len()];
         for (_, i, id) in pairs {
@@ -243,7 +276,13 @@ impl Library {
 
     /// Guarda quem foi ouvido num projeto. Com `replace`, a gravação foi refeita, e as aparições
     /// anteriores dele saem.
-    pub fn record(&self, project: &str, heard: &[Heard], replace: bool) -> Result<()> {
+    pub fn record(
+        &self,
+        project: &str,
+        heard: &[Heard],
+        replace: bool,
+        how: Recognition,
+    ) -> Result<()> {
         let usable = |h: &&Heard| h.seconds >= MIN_SECONDS && !h.embedding.is_empty();
         let heard: Vec<Heard> = heard.iter().filter(usable).cloned().collect();
         if heard.is_empty() && !replace {
@@ -251,7 +290,7 @@ impl Library {
         }
         let removed = self.change(|data| {
             // Compara antes de remover: refazer uma gravação não pode fazer a voz perder o nome.
-            let found = data.matches(&heard);
+            let found = data.matches(&heard, how);
             let mut removed = Vec::new();
             for voice in data.voices.iter_mut().filter(|_| replace) {
                 voice.appearances.retain(|a| {
@@ -369,13 +408,14 @@ impl Library {
 /// Guarda quem foi ouvido numa gravação que terminou bem, se a pessoa quiser que o app lembre.
 /// `draft` diz como cada marcação ficou no texto do projeto.
 pub fn remember(project: &str, mut heard: Vec<Heard>, draft: &Draft, replace: bool) -> Result<()> {
-    if !Settings::load()?.remember_voices {
+    let settings = Settings::load()?;
+    if !settings.remember_voices {
         return Ok(());
     }
     for person in &mut heard {
         person.label = person.label.take().map(|label| draft.label(&label));
     }
-    Library::open()?.record(project, &heard, replace)
+    Library::open()?.record(project, &heard, replace, settings.recognition)
 }
 
 /// WAV mono de 16 bits a 16 kHz.
@@ -402,6 +442,8 @@ fn write_wav(path: &Path, samples: &[f32]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const USUAL: Recognition = Recognition::Balanced;
 
     fn heard(label: &str, x: f32, y: f32) -> Heard {
         let norm = x.hypot(y);
@@ -444,10 +486,10 @@ mod tests {
         let (_root, library) = library();
         assert!(library.voices().unwrap().is_empty() && library.stamp().is_none());
         let first = [heard("Pessoa 1", 1.0, 0.0), heard("Pessoa 2", 0.0, 1.0)];
-        library.record("a", &first, false).unwrap();
+        library.record("a", &first, false, USUAL).unwrap();
         assert!(library.voices().unwrap().iter().all(|v| !v.is_recurring()));
         library
-            .record("b", &[heard("Pessoa 1", 0.1, 1.0)], false)
+            .record("b", &[heard("Pessoa 1", 0.1, 1.0)], false, USUAL)
             .unwrap();
         let voices = library.voices().unwrap();
         assert_eq!(voices.len(), 2);
@@ -471,10 +513,10 @@ mod tests {
     fn people_in_one_recording_are_different_voices() {
         let (_root, library) = library();
         library
-            .record("a", &[heard("Pessoa 1", 1.0, 0.0)], false)
+            .record("a", &[heard("Pessoa 1", 1.0, 0.0)], false, USUAL)
             .unwrap();
         let alike = [heard("Pessoa 1", 1.0, 0.2), heard("Pessoa 2", 1.0, 0.0)];
-        library.record("b", &alike, false).unwrap();
+        library.record("b", &alike, false, USUAL).unwrap();
         let voices = library.voices().unwrap();
         assert_eq!(voices.len(), 2);
         let last = voices[0].appearances.last().unwrap();
@@ -486,12 +528,12 @@ mod tests {
     fn redoing_replaces_and_forgetting_erases() {
         let (_root, library) = library();
         library
-            .record("a", &[heard("Pessoa 1", 1.0, 0.0)], false)
+            .record("a", &[heard("Pessoa 1", 1.0, 0.0)], false, USUAL)
             .unwrap();
         let old = library.voices().unwrap().remove(0);
         library.name(old.id, "Ana").unwrap();
         library
-            .record("a", &[heard("Pessoa 2", 1.0, 0.1)], true)
+            .record("a", &[heard("Pessoa 2", 1.0, 0.1)], true, USUAL)
             .unwrap();
         let voices = library.voices().unwrap();
         assert_eq!((voices.len(), voices[0].appearances.len()), (1, 1));
@@ -500,7 +542,7 @@ mod tests {
 
         // Dar um nome que já existe junta as duas vozes, e dá para separar de novo.
         library
-            .record("b", &[heard("João", 0.0, 1.0)], false)
+            .record("b", &[heard("João", 0.0, 1.0)], false, USUAL)
             .unwrap();
         let other = library.voices().unwrap().remove(1);
         assert_eq!(other.suggested_name(), Some("João"));
@@ -519,11 +561,28 @@ mod tests {
     }
 
     #[test]
+    fn caution_decides_who_is_the_same() {
+        for (how, voices) in [
+            (Recognition::Cautious, 2),
+            (Recognition::Balanced, 2),
+            (Recognition::Bold, 1),
+        ] {
+            let (_root, library) = library();
+            for (project, y) in [("a", 0.0), ("b", 2.0)] {
+                // Semelhança de 0,45 entre as duas.
+                let heard = [heard("Pessoa 1", 1.0, y)];
+                library.record(project, &heard, false, how).unwrap();
+            }
+            assert_eq!(library.voices().unwrap().len(), voices, "{how:?}");
+        }
+    }
+
+    #[test]
     fn too_little_speech_is_not_kept() {
         let (_root, library) = library();
         let mut short = heard("Pessoa 1", 1.0, 0.0);
         short.seconds = 1.0;
-        library.record("a", &[short], false).unwrap();
+        library.record("a", &[short], false, USUAL).unwrap();
         assert!(library.voices().unwrap().is_empty());
     }
 }

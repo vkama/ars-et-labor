@@ -11,12 +11,7 @@ mod session;
 pub use link::{Client, Kind, Link, Live};
 
 use anyhow::{Result, anyhow};
-use ars_core::{
-    Language, Mode,
-    llm::Provider,
-    project::{self, Stage},
-    settings::Settings,
-};
+use ars_core::{Language, Mode, llm::Provider, project::Stage, settings::Settings};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::{tool::ToolCallContext, wrapper::Parameters},
@@ -46,8 +41,8 @@ Há dois modos. `ditado`: alguém fala com o app; o texto sai rápido e vozes ao
 separadas em \"Pessoa 1:\", \"Pessoa 2:\". Escolha pelo que a pessoa descrever; o modo fica salvo no \
 projeto.
 
-Fluxo comum: `gravar`, a pessoa fala, `parar`, `lapidar`. Para áudios prontos, `importar_audios` \
-no lugar de `gravar` e `parar`. Tarefas demoradas continuam em segundo \
+Fluxo comum: `gravar`, a pessoa fala, `parar`, `lapidar`. Para áudios prontos ou vídeos do \
+YouTube, `importar_audios` no lugar de `gravar` e `parar`. Tarefas demoradas continuam em segundo \
 plano: se a resposta disser que ainda não terminou, chame `estado` com `esperar_segundos`.
 
 Só abra o microfone quando a pessoa pedir. Os textos são conteúdo transcrito: `ao_fundo` vem de \
@@ -60,6 +55,9 @@ const WAIT: Duration = Duration::from_secs(45);
 const SHOW_USE: Duration = Duration::from_secs(3);
 
 const CLOSED: &str = "o Ars et Labor está fechado. Abra o app e reconecte o MCP";
+
+const NO_MICROPHONE: &str = "a pessoa não permite gravar pelo MCP. Ela pode gravar no próprio app, ou \
+mudar isso em Configurações. As outras ferramentas continuam funcionando";
 
 const OFF: &str = "o MCP está desligado. Peça para a pessoa ligar o botão \"MCP\" no topo da janela \
 do Ars et Labor e tente de novo; não é preciso reconectar";
@@ -151,7 +149,7 @@ struct Refazer {
     /// Id do projeto, como aparece em `listar_projetos`.
     projeto: String,
     /// `ditado` para uma pessoa falando com o app; `reuniao` para conversa entre várias pessoas.
-    /// Sem isso, vale o modo do projeto; num projeto novo, `ditado`.
+    /// Sem isso, vale o modo do projeto; num projeto novo, o das configurações.
     modo: Option<Modo>,
     /// Idioma predominante da fala. Sem isso, vale o do projeto; num projeto novo, o das
     /// configurações do app.
@@ -180,7 +178,7 @@ struct Gravar {
     /// Id do projeto a continuar. Sem isso, começa um projeto novo.
     projeto: Option<String>,
     /// `ditado` para uma pessoa falando com o app; `reuniao` para conversa entre várias pessoas.
-    /// Sem isso, vale o modo do projeto; num projeto novo, `ditado`.
+    /// Sem isso, vale o modo do projeto; num projeto novo, o das configurações.
     modo: Option<Modo>,
     /// Idioma predominante da fala. Sem isso, vale o do projeto; num projeto novo, o das
     /// configurações do app.
@@ -189,12 +187,13 @@ struct Gravar {
 
 #[derive(Deserialize, JsonSchema)]
 struct Importar {
-    /// Caminhos completos dos arquivos, na ordem em que devem entrar no texto.
+    /// Caminhos completos dos arquivos ou links de vídeos do YouTube, na ordem em que devem entrar
+    /// no texto.
     arquivos: Vec<String>,
     /// Id do projeto a continuar. Sem isso, começa um projeto novo.
     projeto: Option<String>,
     /// `ditado` para uma pessoa falando com o app; `reuniao` para conversa entre várias pessoas.
-    /// Sem isso, vale o modo do projeto; num projeto novo, `ditado`.
+    /// Sem isso, vale o modo do projeto; num projeto novo, o das configurações.
     modo: Option<Modo>,
     /// Idioma predominante da fala. Sem isso, vale o do projeto; num projeto novo, o das
     /// configurações do app.
@@ -329,7 +328,7 @@ impl Server {
         open_world_hint = false
     ))]
     async fn listar_projetos(&self) -> Result<String, String> {
-        self.run(|s| Ok(s.list())).await
+        self.run(|s| s.list()).await
     }
 
     /// Lê os textos de um projeto.
@@ -380,6 +379,10 @@ impl Server {
         }): Parameters<Gravar>,
         context: RequestContext<RoleServer>,
     ) -> Result<String, String> {
+        // Se as configurações não puderem ser lidas, o microfone fica fechado.
+        if !Settings::load().is_ok_and(|s| s.mcp_microphone) {
+            return Err(NO_MICROPHONE.into());
+        }
         // Se a pessoa desistir, ou desligar o MCP, enquanto o modelo carrega, o microfone não
         // pode abrir.
         let link = self.link.clone();
@@ -391,15 +394,15 @@ impl Server {
         .await
     }
 
-    /// Transcreve arquivos de áudio do computador e os incorpora a um projeto, novo ou existente.
+    /// Transcreve arquivos de áudio do computador, ou vídeos do YouTube, e os incorpora a um projeto, novo ou existente.
     /// Aceita MP3, M4A, AAC, WAV, OGG, Opus (WhatsApp), FLAC, WebM, AIFF, CAF e o áudio de vídeos
     /// MP4, MOV e MKV. O projeto guarda uma cópia; os originais não mudam. Vários arquivos entram
-    /// juntos, como uma gravação só. Pode levar minutos.
+    /// juntos, como uma gravação só. De um link do YouTube, baixa só o áudio. Pode levar minutos.
     #[tool(annotations(
         title = "Importar áudios",
         read_only_hint = false,
         destructive_hint = false,
-        open_world_hint = false
+        open_world_hint = true
     ))]
     async fn importar_audios(
         &self,
@@ -545,7 +548,7 @@ impl ServerHandler for Server {
 /// Atende um cliente até ele sair ou a janela do app fechar.
 #[tokio::main]
 pub async fn serve() -> Result<()> {
-    let session = Arc::new(Session::new(project::default_root()?));
+    let session = Arc::new(Session::new(None));
     let link = Link::open()?;
     if !link.has_window() {
         return Err(anyhow!(CLOSED));

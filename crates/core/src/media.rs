@@ -1,11 +1,12 @@
 //! Leitura de arquivos de áudio (e do áudio de vídeos) que não foram gravados pelo app.
 
+use crate::youtube::Video;
 use anyhow::{Context, Result, anyhow, bail};
 use sherpa_onnx::LinearResampler;
 use std::{
     fs::File,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
+    path::{Path, PathBuf},
     sync::OnceLock,
 };
 use symphonia::core::{
@@ -17,6 +18,13 @@ use symphonia::core::{
     formats::{FormatReader, TrackType, probe::Hint},
     io::MediaSourceStream,
 };
+
+/// De onde vem o áudio de uma importação.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    File(PathBuf),
+    YouTube(Video),
+}
 
 /// Taxa em que os arquivos são entregues.
 pub const RATE: u32 = 48_000;

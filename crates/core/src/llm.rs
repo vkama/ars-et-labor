@@ -624,12 +624,34 @@ pub fn polish(provider: Provider, mode: Mode, transcript: &str) -> Result<Polish
         Mode::Meeting => MEETING,
     };
     let settings = Settings::load()?;
-    let prompt = format!(
-        "{rules}\n{ALWAYS}\n\n<transcricao>\n{}\n</transcricao>",
-        transcript.trim()
-    );
+    let prompt = polish_prompt(rules, &settings, transcript);
     let answer = provider.ask(settings.account(provider), &prompt)?;
     Ok(parse_polished(&answer))
+}
+
+/// As preferências vêm antes das regras fixas, que têm a última palavra.
+fn polish_prompt(rules: &str, settings: &Settings, transcript: &str) -> String {
+    let mut prompt = format!("{rules}\n");
+    let vocabulary = settings.vocabulary.trim();
+    if !vocabulary.is_empty() {
+        prompt += &format!(
+            "\nO reconhecimento pode ter errado estes nomes e termos. Quando a fala claramente se \
+             referir a um deles, escreva como na lista; não os use em nenhum outro caso.\n\
+             <vocabulario>\n{vocabulary}\n</vocabulario>\n"
+        );
+    }
+    let instructions = settings.instructions.trim();
+    if !instructions.is_empty() {
+        prompt += &format!(
+            "\nPreferências de estilo da pessoa, desde que não contrariem as regras a seguir:\n\
+             <preferencias>\n{instructions}\n</preferencias>\n\nRegras:\n"
+        );
+    }
+    prompt += &format!(
+        "{ALWAYS}\n\n<transcricao>\n{}\n</transcricao>",
+        transcript.trim()
+    );
+    prompt
 }
 
 fn parse_polished(answer: &str) -> Polished {
@@ -658,6 +680,23 @@ mod tests {
         assert_eq!(p.text, "Pinte de amarelo claro.");
         assert_eq!(parse_polished("Só texto").title, None);
         assert_eq!(parse_polished("# Só título").text, "# Só título");
+    }
+
+    #[test]
+    fn preferences_enter_the_prompt_only_when_set() {
+        let mut settings = Settings::default();
+        let plain = polish_prompt(MEETING, &settings, " Oi. ");
+        assert!(!plain.contains("<vocabulario>") && !plain.contains("<preferencias>"));
+        assert!(plain.ends_with("<transcricao>\nOi.\n</transcricao>"));
+        settings.vocabulary = "Ars et Labor\n".into();
+        settings.instructions = "Mais formal.".into();
+        let prompt = polish_prompt(MEETING, &settings, "Oi.");
+        assert!(prompt.contains("<vocabulario>\nArs et Labor\n</vocabulario>"));
+        let at = |text: &str| prompt.find(text).unwrap();
+        assert!(
+            at("Mais formal.") < at(ALWAYS),
+            "as regras fixas vêm depois"
+        );
     }
 
     #[test]

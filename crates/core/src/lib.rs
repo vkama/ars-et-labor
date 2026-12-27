@@ -1,20 +1,26 @@
 //! Tudo que não é interface: captura, fala, modelos, LLMs e projetos em disco.
 
 pub mod audio;
+mod call;
 pub mod conversation;
+pub mod cut;
 pub mod draft;
 pub mod language;
 pub mod llm;
+mod m4a;
 pub mod media;
 pub mod mode;
 pub mod models;
 pub mod names;
 pub mod people;
+pub mod player;
 pub mod project;
 pub mod settings;
 pub mod speakers;
 pub mod speech;
+pub mod timing;
 pub mod voices;
+pub mod youtube;
 
 /// O que acontece durante uma gravação, na ordem em que acontece.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +38,8 @@ pub enum Event {
     Background { text: String, at: f32 },
     /// A revisão chegou a este ponto do áudio, em segundos.
     Processed(f32),
+    /// Fração já baixada do que vem da internet; `None` quando o download termina.
+    Fetching(Option<f32>),
     /// Duração, em segundos, do que está sendo importado, assim que conhecida.
     Length(f32),
     /// Texto da gravação inteira com as falas separadas por pessoa; substitui todos os blocos.

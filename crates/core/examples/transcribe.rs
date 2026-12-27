@@ -66,7 +66,7 @@ fn main() -> anyhow::Result<()> {
     let mut blocks: Vec<(String, f32)> = Vec::new();
     for event in events {
         match event {
-            Event::Level(_) | Event::Processed(_) | Event::Length(_) => {}
+            Event::Level(_) | Event::Processed(_) | Event::Length(_) | Event::Fetching(_) => {}
             Event::Partial(t) => eprintln!("[{:5.1?}] … {t}", started.elapsed()),
             Event::Final { text: t, pause } => {
                 eprintln!("[{:5.1?}] ✓ {t} (pausa {pause:.1}s)", started.elapsed());

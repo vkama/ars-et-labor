@@ -42,7 +42,7 @@ pub struct Live {
     pub levels: Vec<f32>,
     /// Duração da gravação até agora.
     pub seconds: u64,
-    /// Fração já feita de uma importação ou transcrição refeita.
+    /// Fração já feita de um download, importação ou transcrição refeita.
     pub done: f32,
 }
 
@@ -50,6 +50,8 @@ pub struct Live {
 pub enum Kind {
     Recording,
     Finishing,
+    /// Baixando o áudio que será importado.
+    Fetching,
     Importing,
     Reprocessing,
     Polishing,
@@ -60,6 +62,7 @@ impl Kind {
         match self {
             Kind::Recording => "gravando",
             Kind::Finishing => "revisando",
+            Kind::Fetching => "baixando áudio",
             Kind::Importing => "importando áudio",
             Kind::Reprocessing => "refazendo a transcrição",
             Kind::Polishing => "lapidando",

@@ -1,7 +1,7 @@
 //! Preferências da pessoa, em um arquivo só. As chaves de API não ficam aqui: elas vão para o
 //! cofre de senhas do sistema (veja [`llm`](crate::llm)).
 
-use crate::{Language, llm::Provider};
+use crate::{Language, Mode, Setup, llm::Provider, voices::Recognition};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -28,11 +28,45 @@ pub struct Account {
     pub model: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub const ALL: [Appearance; 3] = [Appearance::System, Appearance::Light, Appearance::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Appearance::System => "Do sistema",
+            Appearance::Light => "Claro",
+            Appearance::Dark => "Escuro",
+        }
+    }
+}
+
+/// Aparelho de gravação. O nome fica junto para mostrar mesmo quando ele está desconectado.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Microphone {
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Idioma dos projetos novos.
     pub language: Language,
+    /// Modo dos projetos novos.
+    pub mode: Mode,
+    /// Sem isso, vale o padrão do sistema.
+    pub microphone: Option<Microphone>,
+    /// Pasta dos projetos. Sem isso, `Documentos/Ars et Labor`.
+    pub folder: Option<PathBuf>,
     /// LLM que já vem escolhida para lapidar.
     pub provider: Provider,
     pub claude: Account,
@@ -40,12 +74,25 @@ pub struct Settings {
     pub gemini: Account,
     /// Guarda as vozes ouvidas, para reconhecê-las depois.
     pub remember_voices: bool,
+    pub recognition: Recognition,
+    /// Nomes e termos que a LLM deve escrever certo ao lapidar.
+    pub vocabulary: String,
+    /// Preferências de estilo ao lapidar.
+    pub instructions: String,
+    /// Lapida sozinho ao parar uma gravação no app.
+    pub polish_on_stop: bool,
+    /// Clientes MCP podem gravar.
+    pub mcp_microphone: bool,
+    pub appearance: Appearance,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             language: Language::default(),
+            mode: Mode::default(),
+            microphone: None,
+            folder: None,
             provider: Provider::default(),
             claude: Account::default(),
             chatgpt: Account::default(),
@@ -54,6 +101,12 @@ impl Default for Settings {
                 model: None,
             },
             remember_voices: true,
+            recognition: Recognition::default(),
+            vocabulary: String::new(),
+            instructions: String::new(),
+            polish_on_stop: false,
+            mcp_microphone: true,
+            appearance: Appearance::default(),
         }
     }
 }
@@ -86,8 +139,23 @@ impl Settings {
         }
     }
 
+    /// Um arquivo ilegível é copiado para `config-ilegivel.json` antes de ser substituído. Se a
+    /// cópia falhar, nada é sobrescrito.
     fn save_to(&self, path: &Path) -> Result<()> {
+        if let Ok(bytes) = fs::read(path)
+            && serde_json::from_slice::<Self>(&bytes).is_err()
+        {
+            crate::write_atomic(&path.with_file_name("config-ilegivel.json"), &bytes)?;
+        }
         crate::write_atomic(path, &serde_json::to_vec_pretty(self)?)
+    }
+
+    /// Como começa um projeto novo.
+    pub fn setup(&self) -> Setup {
+        Setup {
+            mode: self.mode,
+            language: self.language,
+        }
     }
 
     pub fn account(&self, provider: Provider) -> &Account {
@@ -128,8 +196,16 @@ mod tests {
         fs::write(&path, r#"{"language":"en"}"#).unwrap();
         let old = Settings::load_from(&path).unwrap();
         assert_eq!(old.language, Language::English);
-        assert!(old.remember_voices);
+        assert!(old.remember_voices && old.mcp_microphone && !old.polish_on_stop);
         fs::write(&path, "{").unwrap();
         assert!(Settings::load_from(&path).is_err());
+
+        // O ilegível fica guardado, e salvar de novo não mexe na cópia.
+        let copy = path.with_file_name("config-ilegivel.json");
+        assert!(!copy.exists());
+        settings.save_to(&path).unwrap();
+        settings.save_to(&path).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"{");
+        assert_eq!(Settings::load_from(&path).unwrap(), settings);
     }
 }

@@ -11,6 +11,14 @@ A transcrição roda inteira no computador. Só **Lapidar** envia algo para fora
 3. Funciona em qualquer hardware. Aceleração é bônus.
 4. Na dúvida, a fala é do operador. O que parece não ser para o app vai para "Ao fundo", nunca para o lixo.
 
+## Instalar
+
+No Windows 10 (2004 ou mais novo) ou 11, de 64 bits, baixe o instalador na página de [versões](https://github.com/vkama/ars-et-labor/releases). Ele instala só para o seu usuário, sem pedir administrador. Como não tem assinatura digital, o Windows pode mostrar um aviso antes de abrir.
+
+- **Atualizar:** instale a versão nova por cima. Antes, feche o app e os clientes MCP que o estiverem usando.
+- **MCP:** se você já usava o app em outra pasta, desligue e ligue o MCP de novo, para os clientes acharem o programa instalado.
+- **Desinstalar:** os projetos, as configurações, as vozes e os modelos ficam no computador.
+
 ## Rodar
 
 No Windows, com [Rust](https://rustup.rs) e o Visual Studio Build Tools (C++):
@@ -26,10 +34,14 @@ O código é portável, mas até agora só foi compilado e testado no Windows.
 | Atalho | Ação |
 | --- | --- |
 | Ctrl+R | Gravar / parar |
+| Ctrl+M | Gravar uma reunião online |
 | Ctrl+L | Lapidar |
 | Ctrl+O | Importar áudios |
 | Ctrl+N | Novo projeto |
 | Ctrl+B | Mostrar / esconder projetos |
+| Ctrl+Espaço | Ouvir a gravação / pausar |
+| Ctrl+Shift+Espaço | Voltar 5 segundos e ouvir |
+| Ctrl+Shift+E | Cortar o áudio do trecho selecionado e ouvir o corte |
 
 ## Ditado ou reunião
 
@@ -46,7 +58,16 @@ Escolha acima do microfone. O modo fica salvo em cada projeto e vale para gravar
 
 Mudar o modo de um projeto não altera o texto que já existe; use ↻ para refazê-lo. Projetos antigos com falas marcadas abrem como reunião, e os outros, como ditado.
 
-O app só grava o microfone. Numa chamada com fones de ouvido, os outros participantes não são ouvidos: use alto-falantes ou importe a gravação da chamada.
+### Reunião online
+
+O botão **Reunião online** (Ctrl+M) começa um projeto novo, em modo reunião, e grava o som do computador junto com o microfone. Serve para Zoom, Google Meet no navegador ou qualquer outro programa, com fones ou alto-falantes. Para encerrar, use o botão de parar ou Ctrl+R.
+
+- **Tudo o que toca entra:** música, vídeos e avisos de outros programas também são gravados. Só o som do próprio app fica de fora.
+- **Mudo na chamada não vale para o app:** quem se silencia no Zoom ou no Meet continua sendo gravado aqui.
+- **Continuar:** o microfone grande, num projeto aberto, grava só o microfone. Para voltar a gravar a chamada, use Reunião online de novo, em outro projeto.
+- **Avise os participantes:** os outros não veem que a conversa está sendo gravada.
+
+Requer o Windows 10 2004 ou mais novo.
 
 ### Nomes
 
@@ -72,24 +93,45 @@ O app lembra de quem fala, entre um projeto e outro. Em **Vozes**, na barra late
 
 ## Idioma
 
-Ao lado do modo, escolha o idioma predominante da fala: português, inglês, espanhol, francês, alemão ou italiano. O padrão dos projetos novos fica em Configurações. Ele fica salvo em cada projeto e vale para gravar, importar e ↻. Termos soltos de outro idioma, como "deploy", continuam no texto.
+Ao lado do modo, escolha o idioma predominante da fala: português, inglês, espanhol, francês, alemão ou italiano. O padrão dos projetos novos, assim como o do modo, fica em Configurações. Ele fica salvo em cada projeto e vale para gravar, importar e ↻. Termos soltos de outro idioma, como "deploy", continuam no texto.
 
 O modelo ao vivo não aceita um idioma e às vezes muda sozinho para o inglês. Quando isso acontece, o de revisão assume a prévia, que passa a atualizar mais devagar até a próxima pausa. Enquanto o modelo de revisão não carrega, essa correção não existe; depois, use ↻.
 
 ## Importar áudios
 
-Pelo botão ao lado do microfone, com Ctrl+O ou soltando os arquivos na janela. Eles entram no projeto aberto ou, sem nenhum aberto, em um novo.
+Pelos botões ao lado do microfone, com Ctrl+O ou soltando os arquivos na janela. Eles entram no projeto aberto ou, sem nenhum aberto, em um novo.
 
 - **Formatos:** MP3, M4A, AAC (LC), ALAC, WAV, OGG, Opus (os áudios do WhatsApp), FLAC, WebM, AIFF e CAF, além do áudio de vídeos MP4, MOV e MKV. AMR e WMA ainda não.
+- **YouTube:** no botão de link, cole o endereço de um vídeo. O app baixa só o áudio, sem o vídeo. No primeiro uso, baixa também o yt-dlp e o Deno (cerca de 70 MB), que ficam em `%LOCALAPPDATA%\ars-et-labor\youtube`, sem instalar nada no sistema. Só no Windows de 64 bits, por enquanto. Os termos do YouTube restringem downloads: use vídeos seus ou que você tenha permissão para baixar.
 - **Vários de uma vez:** entram em ordem, como uma gravação só, para cada pessoa ter um único número.
 - **Tudo ou nada:** o projeto só muda no fim. Se um arquivo falhar ou você cancelar, nada é importado.
 - **Cópia:** o projeto guarda o áudio em AAC, como uma gravação, então ↻ também funciona. Os originais não mudam.
+
+## Ouvir a gravação
+
+Acima do texto, o player toca o áudio do projeto e marca a palavra que está sendo dita. O texto rola junto e continua editável.
+
+- **Velocidade:** de 0,5× a 3×, sem mudar o tom da voz.
+- **Ir a um ponto:** arraste a barra ou, depois do primeiro play, clique numa palavra.
+- **Rolar o texto** por conta própria solta a marcação; ela volta a guiar a tela quando a palavra aparece de novo ou quando você pula para outro ponto.
+- **Primeira vez em cada áudio:** o app ouve a gravação para achar o tempo das palavras, cerca de 16 vezes mais rápido que a fala nos testes. O áudio já toca enquanto isso. Vale para projetos antigos e não muda nenhum texto.
+- **Texto muito diferente do áudio:** nada é marcado, mas o áudio toca. Se foi a transcrição que saiu errada, use ↻.
+
+### Cortar um trecho
+
+Selecione um pedaço do texto e clique em **Cortar áudio**, que aparece ao lado da seleção, ou use o botão direito. O corte toca ali mesmo; se estiver bom, clique em **Salvar**.
+
+- **Palavras inteiras:** uma palavra selecionada pela metade entra inteira. O app ouve os dois lados de cada corte possível e escolhe um ponto em que nenhuma palavra do trecho é partida. Na fala emendada, em que não há silêncio entre as palavras, pode sobrar um resto de som da vizinha, de centésimos de segundo.
+- **Rápido:** o corte fica pronto em poucos segundos, seja qual for o tamanho da gravação. Se o áudio nunca tocou, o app antes localiza as palavras dele.
+- **Formato:** M4A (AAC), cerca de oito vezes menor que WAV. O que você ouve antes de salvar é o mesmo áudio do arquivo.
+- **Texto editado:** se uma das pontas difere do que foi dito, o app avisa para você conferir. O que você apagou do meio do texto continua no áudio.
 
 ## Onde ficam os arquivos
 
 Cada projeto é uma pasta comum em `Documentos/Ars et Labor`:
 
 - `audio.aac`: gravação original ou áudio importado (`audio-2.aac` em diante, se você continuar depois)
+- `audio.tempos.json`: quando cada palavra é dita, criado na primeira vez que o áudio toca; pode ser apagado
 - `transcricao.md`: o que foi dito
 - `lapidado.md`: versão da LLM
 - `*.anterior.md`, `*.anterior-2.md`...: versões guardadas sempre que uma etapa é refeita
@@ -97,6 +139,20 @@ Cada projeto é uma pasta comum em `Documentos/Ars et Labor`:
 - `projeto.json`: título, data, duração, modo e idioma
 
 `ARS_ET_LABOR_HOME` e `ARS_ET_LABOR_MODELS` trocam as pastas de projetos e de modelos.
+
+## Configurações
+
+Além das contas das LLMs, descritas a seguir:
+
+- **Projetos novos:** idioma e modo iniciais, também para os criados pelo MCP.
+- **Microfone:** um aparelho fixo ou o padrão do sistema. Se o escolhido estiver desconectado, o app grava com o padrão.
+- **O MCP pode gravar:** desligado, os clientes MCP leem, importam e lapidam, mas não abrem o microfone.
+- **Lapidar:** vocabulário (nomes e termos que a LLM deve escrever certo), instruções de estilo e lapidar sozinho ao parar uma gravação, desligado de fábrica porque envia o texto para fora. O vocabulário e as instruções vão junto com o texto, e não mudam a transcrição.
+- **Vozes:** ligar ou desligar a memória, e o quanto o app arrisca ao reconhecer.
+- **Pasta dos projetos:** trocar não move nada; os projetos de antes voltam a aparecer se você voltar para a pasta.
+- **Tema:** do sistema, claro ou escuro.
+
+Tudo fica em `config.json`, na pasta de dados do app (no Windows, `%LOCALAPPDATA%\ars-et-labor`), exceto as chaves de API. Se esse arquivo ficar ilegível, o app guarda uma cópia em `config-ilegivel.json` antes de sobrescrevê-lo.
 
 ## LLMs
 
@@ -128,14 +184,14 @@ Outros clientes MCP podem usar o mesmo executável, por stdio, com o argumento `
 | `listar_projetos`, `ler_projeto` | lista de projetos, abas de texto e copiar |
 | `escrever_texto` | editar o texto (guarda a versão anterior) |
 | `gravar`, `parar` | botão do microfone; sem `projeto`, começa um novo |
-| `importar_audios` | Importar; recebe caminhos completos, inclusive do WSL, e `parar` cancela |
+| `importar_audios` | Importar; recebe caminhos completos, inclusive do WSL, ou links do YouTube, e `parar` cancela |
 | `refazer_transcricao` | botão ↻; `parar` cancela |
 | `lapidar` | Lapidar, com `claude`, `chatgpt` ou `gemini`; sem `llm`, usa a padrão |
 | `estado` | texto ao vivo, progresso e avisos |
 | `abrir_pasta` | abrir a pasta do projeto |
 
 - **Modo:** `gravar`, `importar_audios` e `refazer_transcricao` aceitam `modo`: `ditado` ou `reuniao`. Sem ele, vale o do projeto.
-- **Idioma:** as mesmas ferramentas aceitam `idioma`: `pt`, `en`, `es`, `fr`, `de` ou `it`. Num projeto novo, sem ele, vale o de Configurações.
+- **Idioma:** as mesmas ferramentas aceitam `idioma`: `pt`, `en`, `es`, `fr`, `de` ou `it`. Num projeto novo, sem ele, vale o de Configurações; o mesmo para `modo`.
 - **Tarefas longas:** cada chamada responde em até uns 45 segundos. O que não terminou continua em segundo plano, e `estado` acompanha.
 - **Microfone:** `gravar` abre o microfone de verdade. Deixe essa ferramenta pedindo confirmação no seu cliente. Se o cliente fechar, a gravação para e é salva; se ele matar o processo, o áudio gravado até ali fica na pasta.
 - **Privacidade:** o que uma ferramenta devolve, inclusive a transcrição, vai para a LLM do cliente que a chamou.
@@ -168,7 +224,7 @@ cargo run --release -p ars-core --example transcribe -- conversa.wav --meeting
 - **Ruído:** o som não passa por filtro. Nos testes, isolar a voz antes de transcrever (VoxLock) subiu o erro com música de 1,8% para 6,5% no Cohere. Em vez disso, no ditado, cada trecho é atribuído a alguém: só vai para "Ao fundo" se estiver 10 dB abaixo do volume habitual **e** a voz não parecer com nenhuma já aceita.
 - **Quem falou:** numa reunião, ao parar, a gravação inteira é dividida em trechos de uma voz só (pyannote segmentation 3.0). Cada trecho ganha uma impressão vocal (CAM++) e um tom, medido por FFT, e os trechos parecidos são agrupados (`people.rs`). Com uma pessoa só, não há marcação. O Cohere não informa horários, então o texto dele é alinhado ao do Parakeet, que informa. Em 48 conversas montadas com 6 vozes do MLS que não serviram para o ajuste, de 1 a 5 pessoas, a contagem acertou em 42; o agrupamento anterior, em 32. A fala atribuída à pessoa errada caiu de 15% para 8%.
 - **Impressão vocal:** um espectro médio por FFT confundiu pessoas em 11% a 17% das comparações; o CAM++, em 0,5%, melhor que outros sete modelos testados.
-- **Vozes entre projetos:** a comparação usa a média das impressões vocais de cada gravação e exige semelhança de 0,5, acima dos 0,35 usados dentro de uma conversa. Esse limite ainda não foi medido com muitas vozes; por isso o app só sugere (`voices.rs`).
+- **Vozes entre projetos:** a comparação usa a média das impressões vocais de cada gravação e exige semelhança de 0,5 (0,6 no cauteloso e 0,4 no ousado), acima dos 0,35 usados dentro de uma conversa. Esses limites ainda não foram medidos com muitas vozes; por isso o app só sugere (`voices.rs`).
 - **Nomes:** saem do texto, por regras locais (`names.rs`), sem LLM.
 - **Repetições:** o revisor às vezes trava ("não, não, não...") e engole o resto. Quando isso acontece, o bloco é dividido na maior pausa e revisado de novo.
 - **Refazer:** o botão ↻ (Ctrl+Shift+R) transcreve de novo a partir do áudio original, para aproveitar modelos e regras mais novos. O texto só é trocado no fim, e nenhuma versão guardada é sobrescrita. Lapidar também pode ser repetido quando quiser.
@@ -177,6 +233,10 @@ cargo run --release -p ars-core --example transcribe -- conversa.wav --meeting
 - **Idioma:** o Cohere exige o idioma de antemão; o Parakeet o escolhe sozinho. A saída do Parakeet é conferida pelas palavras de ligação (`language.rs`), e o bloco que saiu do idioma fecha na primeira pausa, porque um bloco novo costuma voltar ao normal.
 - **Embeddings:** não economizam tokens ao conversar com Claude ou ChatGPT, que só recebem texto. Servem para busca: com muitos projetos, dá para enviar só os trechos relevantes. Ficam para quando essa busca existir.
 - **Importação:** o Symphonia lê os formatos, com o `symphonia-opus` para o Opus. Tudo em Rust, sem precisar do ffmpeg.
+- **Reunião online:** o app ouve o que os programas tocam (*process loopback* do Windows), não um aparelho de som, então trocar de fone no meio não interrompe a gravação. As duas fontes são somadas no ritmo do relógio (`call.rs`): se uma para, a outra continua.
+- **YouTube:** só o yt-dlp acompanha as mudanças do site, então ele é um programa à parte, e não código do app. O Deno, que ele usa para o YouTube, tem versão fixa. O yt-dlp não: quando um download falha e a cópia tem mais de um dia, o app baixa a versão mais nova e tenta de novo.
+- **Tempo das palavras:** só o Parakeet informa horários, e o texto da tela é o do Cohere, corrigido ou lapidado. Por isso o player guarda o que o Parakeet ouviu e alinha a ele o texto do momento (`timing.rs`), sem gravar horários no texto. Entre duas palavras reconhecidas, as que não coincidem dividem o tempo por igual.
+- **Cortes:** o horário do Parakeet erra até 0,4 s, e o ponto mais quieto muitas vezes fica dentro de uma palavra. Por isso `cut.rs` testa cortes a cada 30 ms em volta do horário e ouve cada lado: o corte fica onde a palavra de antes termina limpa e a de depois começa limpa. Em 21 trechos de fala sintética com horários conhecidos, 36 das 42 pontas ficaram a até 0,06 s do ponto certo, e a pior, a 0,12 s. Em 32 trechos ao acaso de dois projetos, conferidos com o Cohere, nenhuma palavra das pontas se perdeu. O M4A é montado em `m4a.rs` com os mesmos quadros AAC da prévia, sem codificar de novo, e marca onde o som começa para o atraso do codificador não tocar.
 - **AAC:** o codificador é o FDK-AAC, da Fraunhofer. Reveja a licença e as patentes antes de distribuir o app comercialmente.
 
 ## Licença
