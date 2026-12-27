@@ -85,12 +85,30 @@ pub struct Circuit {
     pub motor: Option<Motor>,
 }
 
-/// Motor de indução com partida direta.
+#[derive(Clone, Debug)]
+pub enum Start {
+    Direct,
+    StarDelta(Box<StarDelta>),
+}
+
+/// O que a estrela-triângulo pede além da partida direta.
+#[derive(Clone, Debug)]
+pub struct StarDelta {
+    /// Da placa: a tensão que cada enrolamento suporta. É a menor das duas, como 380 em 380/660 V.
+    pub delta_voltage: Traced<Volts>,
+    pub delta_contactor: Traced<Amperes>,
+    pub star_contactor: Traced<Amperes>,
+    /// Ajuste do relé de tempo.
+    pub time: Traced<Seconds>,
+}
+
+/// Motor de indução trifásico.
 #[derive(Clone, Debug)]
 pub struct Motor {
     pub tag: String,
+    pub start: Start,
     pub efficiency: Traced<Ratio>,
-    /// Corrente do contator na categoria AC-3.
+    /// Corrente do contator na categoria AC-3. Na estrela-triângulo, o de rede.
     pub contactor: Traced<Amperes>,
     pub relay_min: Traced<Amperes>,
     pub relay_max: Traced<Amperes>,
@@ -222,7 +240,7 @@ impl Circuit {
         if let (Some(motor), Some(phases)) = (&motor, &phases)
             && phases.value != Phases::Three
         {
-            p.push(format!("{}: a partida direta só está pronta para motor trifásico", motor.tag));
+            p.push(format!("{}: a partida só está pronta para motor trifásico", motor.tag));
         }
         Some(Self {
             tag: tag.to_owned(),
@@ -243,6 +261,30 @@ impl Circuit {
 
 impl Motor {
     fn new(tag: &str, r: &Record, p: &mut Vec<String>) -> Option<Self> {
+        let kind = r.has("partida").then(|| r.text(tag, "partida", p)).flatten();
+        let clean = |text: &str| text.to_lowercase().replace('â', "a").replace(['-', '/', ' '], "");
+        let start = match kind.as_ref().map(|kind| clean(&kind.value)).as_deref() {
+            None | Some("direta") => Some(Start::Direct),
+            Some("estrelatriangulo" | "yd" | "yδ" | "y∆") => {
+                let delta_voltage = r.quantity(tag, "tensão em triângulo", p);
+                let delta_contactor = r.quantity(tag, "contator triângulo", p);
+                let star_contactor = r.quantity(tag, "contator estrela", p);
+                let time = r.quantity(tag, "tempo em estrela", p);
+                (|| {
+                    Some(Start::StarDelta(Box::new(StarDelta {
+                        delta_voltage: delta_voltage?,
+                        delta_contactor: delta_contactor?,
+                        star_contactor: star_contactor?,
+                        time: time?,
+                    })))
+                })()
+            }
+            Some(_) => {
+                let (text, origin) = kind.as_ref().map(|k| (k.value.as_str(), k.origin.to_string())).unwrap_or_default();
+                p.push(format!("{tag}, partida: \"{text}\" não é direta nem estrela-triângulo ({origin})"));
+                None
+            }
+        };
         let efficiency = r.quantity(tag, "rendimento", p);
         let contactor = r.quantity(tag, "contator", p);
         let relay_min = r.quantity(tag, "relé mínimo", p);
@@ -251,6 +293,7 @@ impl Motor {
         let coil = r.quantity(tag, "tensão da bobina", p);
         Some(Self {
             tag: tag.to_owned(),
+            start: start?,
             efficiency: efficiency?,
             contactor: contactor?,
             relay_min: relay_min?,

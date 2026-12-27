@@ -9,9 +9,10 @@ use ars_diagram::{
     calc::Verdict,
     dxf,
     export,
-    netlist::State,
+    netlist::{Connection, State},
     report::{Report, Subject},
     sheet::{HEIGHT, P, Sheet, WIDTH},
+    units::Quantity as _,
 };
 use gpui_kit::{
     component::{
@@ -22,7 +23,7 @@ use gpui_kit::{
     *,
 };
 use solid::Solid;
-use std::{cell::Cell, collections::BTreeSet, path::PathBuf, rc::Rc, sync::Arc};
+use std::{cell::Cell, collections::{BTreeMap, BTreeSet}, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 pub use measure::Measure;
 
@@ -74,6 +75,8 @@ pub struct Diagrams {
     selected: Option<String>,
     /// O que a pessoa atuou e o que resultou, em cada circuito.
     held: Vec<(Subject, BTreeSet<String>, State)>,
+    /// Relés de tempo contando, por partida. Tirar daqui cancela.
+    timers: BTreeMap<usize, Task<()>>,
     solid: Option<Arc<Solid>>,
     angles: (f32, f32),
     measure: Option<Measure>,
@@ -103,6 +106,7 @@ impl Diagrams {
             press: None,
             selected: None,
             held: Vec::new(),
+            timers: BTreeMap::new(),
             solid: None,
             angles: (-0.5, 0.35),
             measure,
@@ -132,7 +136,8 @@ impl Diagrams {
                 self.selected = None;
                 self.report = Some(report);
                 self.sources = sources;
-                self.simulate();
+                self.timers.clear();
+                self.simulate(cx);
             }
             Err(error) => self.problems = format!("{error:#}").lines().map(str::to_owned).collect(),
         }
@@ -200,11 +205,33 @@ impl Diagrams {
     }
 
     /// Recalcula todos os circuitos e redesenha as folhas com os contatos no lugar.
-    fn simulate(&mut self) {
+    fn simulate(&mut self, cx: &mut Context<Self>) {
         let Some(report) = &self.report else { return };
         for (subject, held, state) in &mut self.held {
             if let Some(list) = report.netlist(*subject) {
                 *state = list.settle(held, state);
+            }
+        }
+        for (i, starter) in report.starters.iter().enumerate() {
+            let Some(star_delta) = &starter.star_delta else { continue };
+            let Some((_, held, state)) = self.held.iter_mut().find(|(other, ..)| *other == Subject::Starter(i)) else { continue };
+            if !state.is_on(&star_delta.timer) {
+                held.remove(&star_delta.elapsed);
+                self.timers.remove(&i);
+            } else if !held.contains(&star_delta.elapsed) {
+                let (time, elapsed) = (Duration::from_secs_f64(star_delta.time.0), star_delta.elapsed.clone());
+                self.timers.entry(i).or_insert_with(|| {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(time).await;
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some((_, held, _)) = this.held.iter_mut().find(|(other, ..)| *other == Subject::Starter(i)) {
+                                held.insert(elapsed);
+                            }
+                            this.simulate(cx);
+                            cx.notify();
+                        });
+                    })
+                });
             }
         }
         let held = &self.held;
@@ -218,7 +245,7 @@ impl Diagrams {
     }
 
     /// Botoeiras só enquanto o mouse segura; disjuntores e o relé térmico trocam a cada clique.
-    fn actuate(&mut self, tag: &str) -> Option<String> {
+    fn actuate(&mut self, tag: &str, cx: &mut Context<Self>) -> Option<String> {
         let subject = self.subject();
         let report = self.report.as_ref()?;
         let list = report.netlist(subject)?;
@@ -242,7 +269,7 @@ impl Diagrams {
         if !held.remove(tag) {
             held.insert(tag.to_owned());
         }
-        self.simulate();
+        self.simulate(cx);
         momentary.then(|| tag.to_owned())
     }
 
@@ -288,7 +315,7 @@ impl Diagrams {
         {
             self.selected = sheet.component_at(self.on_sheet(event.position)).map(str::to_owned);
             if let Some(tag) = self.selected.clone() {
-                button = self.actuate(&tag);
+                button = self.actuate(&tag, cx);
             }
         }
         self.press = Some(Press {
@@ -330,7 +357,7 @@ impl Diagrams {
             if let Some((_, held, _)) = self.held.iter_mut().find(|(other, ..)| *other == subject) {
                 held.remove(&tag);
             }
-            self.simulate();
+            self.simulate(cx);
         }
         cx.notify();
     }
@@ -393,19 +420,31 @@ impl Diagrams {
         let component = self.selected.as_ref().and_then(|tag| list?.component(tag));
         let status = match (self.subject(), self.state(), report) {
             (Subject::Starter(i), Some(state), Some(report)) => {
-                let tags = &report.starters[i].tags;
-                Some(match state.motors.contains_key(&tags.motor) {
-                    true => format!("{} ligado", tags.motor),
-                    false => format!("{} parado", tags.motor),
+                let motor = &report.starters[i].tags.motor;
+                Some(match state.motors.get(motor).map(|run| run.connection) {
+                    None => format!("{motor} parado"),
+                    Some(Connection::Direct) => format!("{motor} ligado"),
+                    Some(Connection::Star) => format!("{motor} em estrela"),
+                    Some(Connection::Delta) => format!("{motor} em triângulo"),
+                    Some(Connection::Faulty) => format!("{motor} com ligação errada"),
                 })
             }
             _ => None,
         };
-        let hint = match (self.page, self.subject()) {
-            (Page::Solid, _) => "Arraste para girar. As larguras seguem os polos de cada disjuntor (18 mm por polo); o resto da caixa é ilustrativo.",
-            (_, Subject::Starter(_)) => "Segure S1 para ligar e S0 para desligar. Clique no relé térmico ou num disjuntor para atuá-lo.",
-            (_, Subject::SingleLine) => "Clique num disjuntor para abrir ou fechar, ou em qualquer componente para ver os dados.",
-            _ => "Use a roda do mouse para aproximar e arraste para mover.",
+        let hint: SharedString = match (self.page, self.subject()) {
+            (Page::Solid, _) => "Arraste para girar. As larguras seguem os polos de cada disjuntor (18 mm por polo); o resto da caixa é ilustrativo.".into(),
+            (_, Subject::Starter(i)) => {
+                let starter = report.and_then(|report| report.starters.get(i));
+                starter.map_or(String::new(), |starter| {
+                    let (start, stop) = (&starter.tags.start, &starter.tags.stop);
+                    let change = starter.star_delta.as_ref().map_or(String::new(), |star_delta| {
+                        format!(" A passagem para triângulo leva {}, o ajuste de {}.", star_delta.time.show(), star_delta.timer)
+                    });
+                    format!("Segure {start} para ligar e {stop} para desligar.{change} Clique no relé térmico ou num disjuntor para atuá-lo.")
+                }).into()
+            }
+            (_, Subject::SingleLine) => "Clique num disjuntor para abrir ou fechar, ou em qualquer componente para ver os dados.".into(),
+            _ => "Use a roda do mouse para aproximar e arraste para mover.".into(),
         };
         let pending: Vec<_> = report
             .into_iter()

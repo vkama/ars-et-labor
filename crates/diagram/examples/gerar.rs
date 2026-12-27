@@ -16,7 +16,7 @@ fn spreadsheet(path: &Path) -> Result<()> {
     let sheet = book.add_worksheet().set_name("Quadro")?;
     sheet.set_column_width(0, 28)?.set_column_width(1, 44)?;
     let texts = [("Projeto", "Oficina de exemplo"), ("Cliente", "Cliente fictício"), ("Quadro", "QD-01"), ("Observação", NOTE)];
-    let numbers = [("Tensão entre fases (V)", 380.), ("Frequência (Hz)", 60.), ("Disjuntor geral (A)", 40.), ("Seção da entrada (mm²)", 10.), ("Queda máxima (%)", 4.)];
+    let numbers = [("Tensão entre fases (V)", 380.), ("Frequência (Hz)", 60.), ("Disjuntor geral (A)", 50.), ("Seção da entrada (mm²)", 16.), ("Queda máxima (%)", 4.)];
     for (row, (name, value)) in texts.iter().enumerate() {
         sheet.write_with_format(row as u32, 0, *name, &bold)?.write(row as u32, 1, *value)?;
     }
@@ -32,20 +32,22 @@ fn spreadsheet(path: &Path) -> Result<()> {
     }
     sheet.set_column_width(1, 30)?;
     #[rustfmt::skip]
-    let circuits: [(&str, &str, &str, &str, f64, f64, f64, &str, f64, f64, Option<f64>); 6] = [
+    #[allow(clippy::type_complexity)]
+    let circuits: [(&str, &str, &str, &str, f64, f64, f64, &str, f64, f64, Option<f64>); 7] = [
         ("C1", "Iluminação da oficina", "Iluminação", "A", 1200., 0.95, 10., "B", 1.5, 25., Some(15.)),
         ("C2", "Tomadas da bancada", "Tomadas", "B", 2000., 0.90, 16., "C", 2.5, 18., Some(21.)),
         ("C3", "Tomadas do escritório", "Tomadas", "C", 1500., 0.90, 16., "C", 2.5, 30., Some(21.)),
         ("C4", "Estufa de secagem", "Aquecimento", "AB", 4500., 1.00, 16., "B", 2.5, 12., Some(21.)),
         ("C5", "Exaustor", "Outro", "C", 600., 0.80, 10., "C", 1.5, 22., None),
         ("C6", "Bomba d'água", "Motor", "ABC", 3., 0.82, 10., "D", 2.5, 35., Some(18.)),
+        ("C7", "Compressor", "Motor", "ABC", 10., 0.85, 20., "D", 4., 20., Some(28.)),
     ];
     for (i, c) in circuits.iter().enumerate() {
         let row = i as u32 + 1;
         sheet.write(row, 0, c.0)?.write(row, 1, c.1)?.write(row, 2, c.2)?.write(row, 3, c.3)?;
-        // O motor vem em cv, com a unidade na própria célula.
-        match c.0 {
-            "C6" => sheet.write(row, 4, "3 cv")?,
+        // Os motores vêm em cv, com a unidade na própria célula.
+        match c.2 {
+            "Motor" => sheet.write(row, 4, format!("{} cv", c.4))?,
             _ => sheet.write(row, 4, c.4)?,
         };
         sheet.write(row, 5, c.5)?.write(row, 6, c.6)?.write(row, 7, c.7)?.write(row, 8, c.8)?.write(row, 9, c.9)?;
@@ -55,13 +57,20 @@ fn spreadsheet(path: &Path) -> Result<()> {
     }
 
     let sheet = book.add_worksheet().set_name("Motores")?;
-    let headers = ["Motor", "Circuito", "Rendimento (%)", "Contator AC-3 (A)", "Relé mínimo (A)", "Relé máximo (A)", "Disjuntor do comando (A)", "Tensão da bobina (V)"];
+    let headers = ["Motor", "Circuito", "Partida", "Rendimento (%)", "Contator AC-3 (A)", "Relé mínimo (A)", "Relé máximo (A)", "Disjuntor do comando (A)", "Tensão da bobina (V)", "Contator triângulo AC-3 (A)", "Contator estrela AC-3 (A)", "Tensão em triângulo (V)", "Tempo em estrela (s)"];
     for (column, header) in headers.iter().enumerate() {
         sheet.write_with_format(0, column as u16, *header, &bold)?;
     }
-    sheet.write(1, 0, "M1")?.write(1, 1, "C6")?;
-    for (i, value) in [83., 9., 4., 6.3, 2., 220.].into_iter().enumerate() {
-        sheet.write(1, i as u16 + 2, value)?;
+    let motors: [(&str, &str, &str, &[f64]); 2] = [
+        ("M1", "C6", "Direta", &[83., 9., 4., 6.3, 2., 220.]),
+        ("M2", "C7", "Estrela-triângulo", &[89., 12., 7., 10., 2., 220., 12., 9., 380., 6.]),
+    ];
+    for (i, (tag, circuit, start, values)) in motors.into_iter().enumerate() {
+        let row = i as u32 + 1;
+        sheet.write(row, 0, tag)?.write(row, 1, circuit)?.write(row, 2, start)?;
+        for (i, value) in values.iter().enumerate() {
+            sheet.write(row, i as u16 + 3, *value)?;
+        }
     }
     book.save(path)?;
     Ok(())

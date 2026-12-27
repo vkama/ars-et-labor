@@ -137,8 +137,8 @@ impl Diagrams {
         if scene == 2 && time == 0. {
             let tag = self.report.as_ref().and_then(|report| Some(report.starters.first()?.tags.start.clone()));
             if let Some(tag) = tag {
-                let _ = self.actuate(&tag);
-                let _ = self.actuate(&tag);
+                let _ = self.actuate(&tag, cx);
+                let _ = self.actuate(&tag, cx);
             }
         }
         window.request_animation_frame();

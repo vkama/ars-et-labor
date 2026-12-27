@@ -1,12 +1,14 @@
-//! Partida direta de um motor trifásico: a lista de ligações, as folhas de força e de comando, e
+//! Partida de um motor trifásico, direta ou estrela-triângulo: a lista de ligações, as folhas de força e de comando, e
 //! a conferência, que liga e desliga o circuito em todas as situações antes de alguém montá-lo.
+//! O que é só da estrela-triângulo está em `star_delta`.
 
 use crate::{
-    calc::{Check, Results},
-    netlist::{Component, Element, Netlist, State},
-    panel::Panel,
+    calc::{Check, Results, relay_current},
+    netlist::{Component, Connection, Element, Netlist, State},
+    panel::{Panel, Start},
     sheet::{Align, P, Rect, Sheet, Tone},
     single_line::{breaker_tag, computed, fact},
+    star_delta::StarDelta,
     symbols::{self, TALL},
     units::number,
 };
@@ -32,18 +34,22 @@ pub struct Tags {
 pub struct Starter {
     pub tags: Tags,
     pub netlist: Netlist,
+    /// `None` na partida direta.
+    pub star_delta: Option<StarDelta>,
 }
 
 impl Starter {
-    /// `circuit` é o índice do circuito e `number` conta as partidas a partir de zero.
-    pub fn new(panel: &Panel, results: &Results, circuit: usize, number_: usize) -> Option<Self> {
+    /// `circuit` é o índice do circuito. `previous` são as partidas já montadas no quadro, para
+    /// nenhuma etiqueta se repetir.
+    pub fn new(panel: &Panel, results: &Results, circuit: usize, previous: &[Self]) -> Option<Self> {
         let data = &panel.circuits[circuit];
         let motor = data.motor.as_ref()?;
-        let n = number_ + 1;
+        let n = previous.len() + 1;
+        let contactors: usize = previous.iter().map(|other| if other.star_delta.is_some() { 3 } else { 1 }).sum();
         let tags = Tags {
             motor: motor.tag.clone(),
             breaker: breaker_tag(circuit),
-            contactor: format!("KM{n}"),
+            contactor: format!("KM{}", contactors + 1),
             relay: format!("FT{n}"),
             control: format!("QC{n}"),
             stop: format!("S{}", 2 * n - 2),
@@ -56,14 +62,19 @@ impl Starter {
             format!("{} A", number(results.circuits[circuit].current.0, 2)),
             "Ib, na memória de cálculo",
         );
+        let inside = format!("{} A", number(relay_current(motor, results.circuits[circuit].current).0, 2));
+        let (contactor_name, through) = match motor.start {
+            Start::Direct => ("Contator", current.clone()),
+            Start::StarDelta(_) => ("Contator de rede", computed("Corrente em triângulo", inside.clone(), "Ib / √3")),
+        };
         let mut list = Netlist::default();
         let mut add = |tag: &str, name: &str, facts| {
             list.components.push(Component { tag: tag.into(), name: name.into(), facts });
         };
         add("X", "Alimentação", vec![fact("Tensão entre fases", &panel.voltage), fact("Frequência", &panel.frequency)]);
         add(&tags.breaker, "Disjuntor do motor", vec![fact("Corrente nominal", &data.breaker), current.clone()]);
-        add(&tags.contactor, "Contator", vec![fact("Corrente em AC-3", &motor.contactor), fact("Tensão da bobina", &motor.coil), current.clone()]);
-        add(&tags.relay, "Relé térmico", vec![fact("Ajuste mínimo", &motor.relay_min), fact("Ajuste máximo", &motor.relay_max), computed("Ajustar em", format!("{} A", number(results.circuits[circuit].current.0, 2)), "corrente do motor")]);
+        add(&tags.contactor, contactor_name, vec![fact("Corrente em AC-3", &motor.contactor), fact("Tensão da bobina", &motor.coil), through]);
+        add(&tags.relay, "Relé térmico", vec![fact("Ajuste mínimo", &motor.relay_min), fact("Ajuste máximo", &motor.relay_max), computed("Ajustar em", inside, "corrente que passa pelo relé")]);
         add(&motor.tag, "Motor trifásico", vec![fact("Potência no eixo", &data.power), fact("Rendimento", &motor.efficiency), fact("Fator de potência", &data.power_factor), current]);
         add(&tags.control, "Disjuntor do comando", vec![fact("Corrente nominal", &motor.control_breaker)]);
         add(&tags.stop, "Botão desliga (NF)", vec![]);
@@ -94,6 +105,10 @@ impl Starter {
         for (tag, from, to) in [(&t.contactor, "A1", "A2"), (&t.running, "X1", "X2"), (&t.tripped, "X1", "X2")] {
             list.elements.push(Element::Load { from: format!("{tag}:{from}"), to: format!("{tag}:{to}"), tag: tag.clone() });
         }
+        if let Start::StarDelta(data) = &motor.start {
+            let star_delta = StarDelta::build(&mut list, &tags, contactors + 2, n, results.circuits[circuit].current, data, motor);
+            return Some(Self { tags, netlist: list, star_delta: Some(star_delta) });
+        }
         let m = &t.motor;
         list.elements.push(Element::Motor { tag: m.clone(), terminals: ["U", "V", "W"].map(|pin| format!("{m}:{pin}")) });
 
@@ -122,7 +137,7 @@ impl Starter {
         net("4", &[format!("{s1}:14"), format!("{km}:14"), format!("{km}:A1")]);
         net("5", &[format!("{km}:24"), format!("{h1}:X1")]);
         net("6", &[format!("{ft}:98"), format!("{h2}:X1")]);
-        Some(Self { tags, netlist: list })
+        Some(Self { tags, netlist: list, star_delta: None })
     }
 
     /// Disjuntores ligados e nenhum botão apertado.
@@ -137,9 +152,9 @@ impl Starter {
         let ready = self.ready();
         let with = |tags: &[&String]| -> BTreeSet<String> { ready.iter().chain(tags.iter().copied()).cloned().collect() };
         let without = |tag: &String| -> BTreeSet<String> { ready.iter().filter(|other| *other != tag).cloned().collect() };
+        let first = if self.star_delta.is_some() { Connection::Star } else { Connection::Direct };
         let runs = |state: &State| {
-            state.is_on(&t.contactor)
-                && state.motors.get(&t.motor).is_some_and(|p| p[0] != p[1] && p[1] != p[2] && p[0] != p[2])
+            state.is_on(&t.contactor) && state.motors.get(&t.motor).is_some_and(|run| run.connection == first)
         };
         let stopped = |state: &State| !state.is_on(&t.contactor) && !state.motors.contains_key(&t.motor);
 
@@ -149,7 +164,8 @@ impl Starter {
         let idle = list.settle(&ready, &State::default());
         check("Energizar os disjuntores não parte o motor", stopped(&idle));
         let pressed = list.settle(&with(&[&t.start]), &idle);
-        check(&format!("Apertar {} liga o motor com três fases distintas", t.start), runs(&pressed));
+        let how = if self.star_delta.is_some() { "em estrela, " } else { "" };
+        check(&format!("Apertar {} liga o motor {how}com três fases distintas", t.start), runs(&pressed));
         let running = list.settle(&ready, &pressed);
         check(&format!("Soltar {} mantém ligado (selo)", t.start), runs(&running) && running.is_on(&t.running));
         let stopping = list.settle(&with(&[&t.stop]), &running);
@@ -166,6 +182,11 @@ impl Starter {
             !off.is_on(&t.contactor) && stopped(&list.settle(&ready, &off))
         });
         check("Faltar energia e voltar não religa sozinho", outage);
+
+        if let Some(star_delta) = &self.star_delta {
+            star_delta.verify(self, &running, &mut check);
+            return checks;
+        }
 
         let inputs = [&t.breaker, &t.control, &t.stop, &t.start, &t.relay];
         let (mut short, mut unstable, mut unexpected) = (false, false, false);
@@ -186,7 +207,8 @@ impl Starter {
         checks
     }
 
-    fn table(&self, sheet: &mut Sheet, x: f32, y: f32, tags: &[&String]) {
+    /// Devolve o y logo abaixo da tabela.
+    pub(crate) fn table(&self, sheet: &mut Sheet, x: f32, y: f32, tags: &[&String]) -> f32 {
         sheet.text(P(x, y), 2.9, Align::Left, Tone::Ink, "Componentes");
         let mut y = y + 5.5;
         for tag in tags {
@@ -202,9 +224,28 @@ impl Starter {
             sheet.soft_line(0.1, &[P(x, y + 1.5), P(285., y + 1.5)]);
             y += 5.4;
         }
+        y
+    }
+
+    pub(crate) fn checks_list(sheet: &mut Sheet, x: f32, y: f32, checks: &[Check], limits: &str) {
+        sheet.text(P(x, y), 2.9, Align::Left, Tone::Ink, "Conferência do circuito, por simulação");
+        for (i, check) in checks.iter().enumerate() {
+            let y = y + 5.5 + 5. * i as f32;
+            crate::report::mark(sheet, P(x, y), check.verdict);
+            sheet.text(P(x + 5., y), 2.4, Align::Left, Tone::Ink, &check.text);
+        }
+        let end = y + 8. + 5. * checks.len() as f32;
+        sheet.text(P(x, end), 2.1, Align::Left, Tone::Soft, limits);
+    }
+
+    fn live<'a>(&'a self, state: Option<&'a State>) -> Live<'a> {
+        Live { tags: &self.tags, state }
     }
 
     pub fn draw_power(&self, state: Option<&State>, control_page: usize) -> Sheet {
+        if let Some(star_delta) = &self.star_delta {
+            return star_delta.draw_power(self, &self.live(state), control_page);
+        }
         let t = &self.tags;
         let list = &self.netlist;
         let on = |tag: &str| state.is_some_and(|state| state.is_on(tag));
@@ -287,91 +328,45 @@ impl Starter {
     }
 
     pub fn draw_control(&self, state: Option<&State>, power_page: usize, checks: &[Check]) -> Sheet {
+        let live = self.live(state);
+        if let Some(star_delta) = &self.star_delta {
+            return star_delta.draw_control(self, &live, power_page, checks);
+        }
         let t = &self.tags;
         let list = &self.netlist;
-        let on = |tag: &str| state.is_some_and(|state| state.is_on(tag));
         let mut sheet = Sheet::new(format!("Partida direta {} · comando", t.motor));
         let s = &mut sheet;
         let (feed, main, seal, run, trip) = (28., 58., 82., 112., 146.);
         let (top, n) = (46., 160.);
         let (r1, r2, r3, r4) = (52., 76., 102., 134.);
 
-        let button = |s: &mut Sheet, tag: &str, x: f32, y: f32, names: [&str; 2], open: bool, name: &str| {
-            s.component(tag, symbols::area(x, y, 17., 6.), |s| {
-                symbols::contact(s, x, y, open, on(tag) == open);
-                symbols::push_button(s, x, y, open);
-                symbols::pins(s, tag, x, y, names);
-                s.text(P(x - 9., y + 6.6), 2.9, Align::Right, Tone::Ink, tag);
-                s.text(P(x - 9., y + 9.8), 2.1, Align::Right, Tone::Soft, name);
-            });
-        };
-        let thermal = |s: &mut Sheet, x: f32, y: f32, names: [&str; 2], open: bool| {
-            s.component(&t.relay, symbols::area(x, y, 17., 6.), |s| {
-                symbols::contact(s, x, y, open, on(&t.relay) == open);
-                symbols::thermal_mark(s, x, y, open);
-                symbols::pins(s, &t.relay, x, y, names);
-                s.text(P(x - 9.6, y + 7.8), 2.9, Align::Right, Tone::Ink, &t.relay);
-            });
-        };
-        let auxiliary = |s: &mut Sheet, x: f32, y: f32, names: [&str; 2]| {
-            s.component(&t.contactor, symbols::area(x, y, 12., 6.), |s| {
-                symbols::contact(s, x, y, true, on(&t.contactor));
-                symbols::pins(s, &t.contactor, x, y, names);
-                s.text(P(x - 4., y + 7.8), 2.9, Align::Right, Tone::Ink, &t.contactor);
-            });
-        };
-        let lamp = |s: &mut Sheet, tag: &str, x: f32, name: &str| {
-            s.component(tag, symbols::area(x, r4, 5., 16.), |s| {
-                if on(tag) {
-                    s.fill(crate::sheet::arc(P(x, r4 + 7.), 3., 0., 360.), Tone::Good);
-                }
-                symbols::lamp(s, x, r4);
-                symbols::pins(s, tag, x, r4, ["X1", "X2"]);
-                s.text(P(x + 4.5, r4 + 7.), 2.9, Align::Left, Tone::Ink, tag);
-                s.text(P(x + 4.5, r4 + 10.2), 2.1, Align::Left, Tone::Soft, name);
-            });
-        };
-
         s.off_page("1L1", P(feed, 19.), P(0., -1.), &format!("1L1, folha {power_page}"));
         s.wire(list, "1L1", 0.3, &[P(feed, 19.), P(feed, 24.)]);
-        s.component(&t.control, symbols::area(feed, 24., 5., 14.), |s| {
-            symbols::contact(s, feed, 24., true, on(&t.control));
-            symbols::breaker_mark(s, feed, 24.);
-            symbols::pins(s, &t.control, feed, 24., ["1", "2"]);
-            s.text(P(feed + 4., 31.8), 2.9, Align::Left, Tone::Ink, &t.control);
-        });
+        live.control_breaker(s, feed, 24.);
         s.wire(list, "1", 0.3, &[P(feed, 24. + TALL), P(feed, top), P(trip, top), P(trip, r1)]);
         for x in [main, run] {
             s.dot(list, "1", P(x, top));
             s.wire(list, "1", 0.3, &[P(x, top), P(x, r1)]);
         }
-        thermal(s, main, r1, ["95", "96"], false);
-        thermal(s, trip, r1, ["97", "98"], true);
-        auxiliary(s, run, r1, ["23", "24"]);
+        live.thermal(s, main, r1, ["95", "96"], false);
+        live.thermal(s, trip, r1, ["97", "98"], true);
+        live.auxiliary(s, &t.contactor, run, r1, ["23", "24"], true);
         s.wire(list, "2", 0.3, &[P(main, r1 + TALL), P(main, r2)]);
-        button(s, &t.stop, main, r2, ["11", "12"], false, "desliga");
+        live.button(s, &t.stop, main, r2, ["11", "12"], false, "desliga");
         let (upper, lower) = (r2 + TALL + 6., r3 + TALL + 6.);
         s.wire(list, "3", 0.3, &[P(main, r2 + TALL), P(main, r3)]);
         s.dot(list, "3", P(main, upper));
         s.wire(list, "3", 0.3, &[P(main, upper), P(seal, upper), P(seal, r3)]);
-        button(s, &t.start, main, r3, ["13", "14"], true, "liga");
-        auxiliary(s, seal, r3, ["13", "14"]);
+        live.button(s, &t.start, main, r3, ["13", "14"], true, "liga");
+        live.auxiliary(s, &t.contactor, seal, r3, ["13", "14"], true);
         s.wire(list, "4", 0.3, &[P(main, r3 + TALL), P(main, r4)]);
         s.dot(list, "4", P(main, lower));
         s.wire(list, "4", 0.3, &[P(main, lower), P(seal, lower), P(seal, r3 + TALL)]);
-        s.component(&t.contactor, symbols::area(main, r4, 6., 18.), |s| {
-            if on(&t.contactor) {
-                s.fill(vec![P(main - 5., r4 + 4.2), P(main + 5., r4 + 4.2), P(main + 5., r4 + 9.8), P(main - 5., r4 + 9.8)], Tone::Good);
-            }
-            symbols::coil(s, main, r4);
-            symbols::pins(s, &t.contactor, main, r4, ["A1", "A2"]);
-            s.text(P(main + 6.5, r4 + 7.), 2.9, Align::Left, Tone::Ink, &t.contactor);
-            s.text(P(main + 6.5, r4 + 10.4), 2.1, Align::Left, Tone::Soft, format!("polos: folha {power_page}"));
-        });
+        live.coil(s, &t.contactor, main, r4, &format!("polos: folha {power_page}"));
         s.wire(list, "5", 0.3, &[P(run, r1 + TALL), P(run, r4)]);
         s.wire(list, "6", 0.3, &[P(trip, r1 + TALL), P(trip, r4)]);
-        lamp(s, &t.running, run, "ligado");
-        lamp(s, &t.tripped, trip, "relé atuado");
+        live.lamp(s, &t.running, run, r4, "ligado");
+        live.lamp(s, &t.tripped, trip, r4, "relé atuado");
         s.wire(list, "N", 0.3, &[P(feed, n), P(trip, n), P(trip, r4 + TALL)]);
         s.off_page("N", P(feed, n), P(-1., 0.), "");
         s.text(P(feed, n + 4.), 2.2, Align::Left, Tone::Soft, format!("N, folha {power_page}"));
@@ -384,13 +379,86 @@ impl Starter {
             s.text(P(at.0, at.1 - 1.), 2.4, Align::Left, Tone::Ink, name);
         }
         self.table(s, 186., 20., &[&t.control, &t.contactor, &t.relay, &t.stop, &t.start, &t.running, &t.tripped]);
-        s.text(P(186., 88.), 2.9, Align::Left, Tone::Ink, "Conferência do circuito, por simulação");
-        for (i, check) in checks.iter().enumerate() {
-            let y = 93.5 + 5. * i as f32;
-            crate::report::mark(s, P(186., y), check.verdict);
-            s.text(P(191., y), 2.4, Align::Left, Tone::Ink, &check.text);
-        }
-        s.text(P(186., 96. + 5. * checks.len() as f32), 2.1, Align::Left, Tone::Soft, "Só continuidade: não simula tempos nem correntes de curto.");
+        Self::checks_list(s, 186., 88., checks, "Só continuidade: não simula tempos nem correntes de curto.");
         sheet
+    }
+}
+
+/// Desenha os símbolos do comando com os contatos na posição de `state`.
+pub(crate) struct Live<'a> {
+    tags: &'a Tags,
+    pub state: Option<&'a State>,
+}
+
+impl Live<'_> {
+    pub fn on(&self, tag: &str) -> bool {
+        self.state.is_some_and(|state| state.is_on(tag))
+    }
+
+    pub fn control_breaker(&self, s: &mut Sheet, x: f32, y: f32) {
+        let tag = &self.tags.control;
+        s.component(tag, symbols::area(x, y, 5., 14.), |s| {
+            symbols::contact(s, x, y, true, self.on(tag));
+            symbols::breaker_mark(s, x, y);
+            symbols::pins(s, tag, x, y, ["1", "2"]);
+            s.text(P(x + 4., y + 7.8), 2.9, Align::Left, Tone::Ink, tag);
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn button(&self, s: &mut Sheet, tag: &str, x: f32, y: f32, names: [&str; 2], open: bool, name: &str) {
+        s.component(tag, symbols::area(x, y, 17., 6.), |s| {
+            symbols::contact(s, x, y, open, self.on(tag) == open);
+            symbols::push_button(s, x, y, open);
+            symbols::pins(s, tag, x, y, names);
+            s.text(P(x - 9., y + 6.6), 2.9, Align::Right, Tone::Ink, tag);
+            s.text(P(x - 9., y + 9.8), 2.1, Align::Right, Tone::Soft, name);
+        });
+    }
+
+    pub fn thermal(&self, s: &mut Sheet, x: f32, y: f32, names: [&str; 2], open: bool) {
+        let tag = &self.tags.relay;
+        s.component(tag, symbols::area(x, y, 17., 6.), |s| {
+            symbols::contact(s, x, y, open, self.on(tag) == open);
+            symbols::thermal_mark(s, x, y, open);
+            symbols::pins(s, tag, x, y, names);
+            s.text(P(x - 9.6, y + 7.8), 2.9, Align::Right, Tone::Ink, tag);
+        });
+    }
+
+    pub fn auxiliary(&self, s: &mut Sheet, tag: &str, x: f32, y: f32, names: [&str; 2], open: bool) {
+        s.component(tag, symbols::area(x, y, 12., 6.), |s| {
+            symbols::contact(s, x, y, open, self.on(tag) == open);
+            symbols::pins(s, tag, x, y, names);
+            s.text(P(x - 4., y + 7.8), 2.9, Align::Right, Tone::Ink, tag);
+        });
+    }
+
+    pub fn lamp(&self, s: &mut Sheet, tag: &str, x: f32, y: f32, name: &str) {
+        s.component(tag, symbols::area(x, y, 5., 16.), |s| {
+            if self.on(tag) {
+                s.fill(crate::sheet::arc(P(x, y + 7.), 3., 0., 360.), Tone::Good);
+            }
+            symbols::lamp(s, x, y);
+            symbols::pins(s, tag, x, y, ["X1", "X2"]);
+            s.text(P(x + 4.5, y + 7.), 2.9, Align::Left, Tone::Ink, tag);
+            s.text(P(x + 4.5, y + 10.2), 2.1, Align::Left, Tone::Soft, name);
+        });
+    }
+
+    pub fn coil(&self, s: &mut Sheet, tag: &str, x: f32, y: f32, note: &str) {
+        s.component(tag, symbols::area(x, y, 6., 18.), |s| {
+            self.coil_body(s, tag, x, y, note);
+            symbols::coil(s, x, y);
+        });
+    }
+
+    pub fn coil_body(&self, s: &mut Sheet, tag: &str, x: f32, y: f32, note: &str) {
+        if self.on(tag) {
+            s.fill(vec![P(x - 5., y + 4.2), P(x + 5., y + 4.2), P(x + 5., y + 9.8), P(x - 5., y + 9.8)], Tone::Good);
+        }
+        symbols::pins(s, tag, x, y, ["A1", "A2"]);
+        s.text(P(x + 6.5, y + 7.), 2.9, Align::Left, Tone::Ink, tag);
+        s.text(P(x + 6.5, y + 10.4), 2.1, Align::Left, Tone::Soft, note);
     }
 }

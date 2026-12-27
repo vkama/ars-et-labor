@@ -59,10 +59,10 @@ impl Report {
         let results = calc::run(&panel);
         let single_line = single_line::netlist(&panel, &results);
         let motors = (0..panel.circuits.len()).filter(|&i| panel.circuits[i].motor.is_some());
-        let starters: Vec<_> = motors
-            .enumerate()
-            .filter_map(|(n, circuit)| Starter::new(&panel, &results, circuit, n))
-            .collect();
+        let mut starters = Vec::new();
+        for circuit in motors {
+            starters.extend(Starter::new(&panel, &results, circuit, &starters));
+        }
         let mut report = Self { panel, results, single_line, starters, starter_checks: Vec::new(), sheets: Vec::new() };
         let first = report.diagram_pages();
         for (i, starter) in report.starters.iter().enumerate() {

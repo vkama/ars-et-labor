@@ -26,7 +26,67 @@ pub enum Element {
     Contact { from: String, to: String, normally_open: bool, by: String },
     /// Bobina ou lâmpada: atua `tag` quando recebe tensão. Não une os dois lados.
     Load { from: String, to: String, tag: String },
+    /// Bobina de um relé de tempo. Atua `tag` como `Load`; os contatos seguem `elapsed`, que só
+    /// vale enquanto a bobina está energizada. Quem conta o tempo é quem simula.
+    Timer { from: String, to: String, tag: String, elapsed: String },
+    /// Motor com três bornes: a ligação interna já veio feita.
     Motor { tag: String, terminals: [String; 3] },
+    /// Motor com as duas pontas de cada enrolamento acessíveis: U1/U2, V1/V2, W1/W2.
+    OpenMotor { tag: String, starts: [String; 3], ends: [String; 3] },
+}
+
+/// Como os enrolamentos estão recebendo tensão.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Connection {
+    Direct,
+    /// Pontas finais unidas entre si, sem fase nenhuma.
+    Star,
+    /// Cada enrolamento entre duas fases.
+    Delta,
+    /// Recebe tensão, mas não gira como devia: falta fase, fase repetida ou ligação incompleta.
+    Faulty,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    pub connection: Connection,
+    /// Fases em U, V e W (ou U1, V1 e W1); vazio onde não chega nenhuma.
+    pub phases: [&'static str; 3],
+}
+
+impl Run {
+    fn direct(phases: [Option<&'static str>; 3]) -> Option<Self> {
+        let [Some(u), Some(v), Some(w)] = phases else { return None };
+        let connection = if distinct([u, v, w]) { Connection::Direct } else { Connection::Faulty };
+        Some(Self { connection, phases: [u, v, w] })
+    }
+
+    /// `ends` traz, de cada ponta final, a fase que chega e o ponto elétrico em que ela está.
+    fn open(starts: [Option<&'static str>; 3], ends: [(Option<&'static str>, usize); 3]) -> Option<Self> {
+        let phases = starts.map(Option::unwrap_or_default);
+        let joined = ends[0].1 == ends[1].1 && ends[1].1 == ends[2].1;
+        let whole = !phases.contains(&"") && distinct(phases);
+        let across = |i: usize| ends[i].0.is_some_and(|end| starts[i].is_some_and(|start| start != end));
+        let connection = if whole && joined && ends[0].0.is_none() {
+            Connection::Star
+        } else if whole && (0..3).all(across) && distinct(ends.map(|(end, _)| end.unwrap_or_default())) {
+            Connection::Delta
+        } else {
+            // Corrente passa por um enrolamento entre fases, ou por dois em série.
+            let series = |i: usize, j: usize| {
+                ends[i].1 == ends[j].1 && starts[i].is_some() && starts[j].is_some() && starts[i] != starts[j]
+            };
+            if !(0..3).any(across) && !series(0, 1) && !series(1, 2) && !series(0, 2) {
+                return None;
+            }
+            Connection::Faulty
+        };
+        Some(Self { connection, phases })
+    }
+}
+
+fn distinct(phases: [&str; 3]) -> bool {
+    phases[0] != phases[1] && phases[1] != phases[2] && phases[0] != phases[2]
 }
 
 #[derive(Clone, Debug)]
@@ -51,8 +111,10 @@ pub struct State {
     pub actuated: BTreeSet<String>,
     /// Por ligação, na ordem de `Netlist::nets`.
     pub potentials: Vec<BTreeSet<&'static str>>,
-    /// Fases que chegam a U, V e W, quando chegam as três.
-    pub motors: BTreeMap<String, [&'static str; 3]>,
+    /// Só os motores que recebem tensão.
+    pub motors: BTreeMap<String, Run>,
+    /// Houve curto em algum passo até chegar aqui, mesmo que o estado final não tenha.
+    pub passing_short: bool,
     /// O circuito fica ligando e desligando sem parar.
     pub unstable: bool,
 }
@@ -62,9 +124,9 @@ impl State {
         self.actuated.contains(tag)
     }
 
-    /// Duas fontes ligadas direto, sem carga no meio.
+    /// Duas fontes ligadas direto, sem carga no meio, agora ou no caminho até este estado.
     pub fn short_circuit(&self) -> bool {
-        self.potentials.iter().any(|potentials| potentials.len() > 1)
+        self.passing_short || self.potentials.iter().any(|potentials| potentials.len() > 1)
     }
 }
 
@@ -107,8 +169,9 @@ impl Netlist {
         let mut pins: BTreeSet<&String> = self.sources.iter().map(|(pin, _)| pin).collect();
         for element in &self.elements {
             match element {
-                Element::Contact { from, to, .. } | Element::Load { from, to, .. } => pins.extend([from, to]),
+                Element::Contact { from, to, .. } | Element::Load { from, to, .. } | Element::Timer { from, to, .. } => pins.extend([from, to]),
                 Element::Motor { terminals, .. } => pins.extend(terminals),
+                Element::OpenMotor { starts, ends, .. } => pins.extend(starts.iter().chain(ends)),
             }
         }
         let uses = |pin: &str| self.nets.iter().flat_map(|net| &net.pins).filter(|p| *p == pin).count();
@@ -116,21 +179,30 @@ impl Netlist {
     }
 
     /// Resolve o circuito a partir do que a pessoa atuou (`held`) e de quem já estava ligado.
-    /// Olha só a continuidade: tensão nominal, sem tempos de atuação nem correntes parasitas.
+    /// Olha só a continuidade: tensão nominal, sem correntes parasitas, e com todos os contatores
+    /// levando o mesmo tempo para atuar.
     pub fn settle(&self, held: &BTreeSet<String>, before: &State) -> State {
         let relays: BTreeSet<&String> = self
             .elements
             .iter()
             .filter_map(|element| match element {
-                Element::Load { tag, .. } => Some(tag),
+                Element::Load { tag, .. } | Element::Timer { tag, .. } => Some(tag),
                 _ => None,
             })
             .collect();
         let mut on: BTreeSet<String> =
             before.actuated.iter().filter(|tag| relays.contains(tag)).cloned().collect();
         let mut state = State::default();
+        let mut passing_short = false;
         for _ in 0..=2 * relays.len() + 2 {
-            let actuated: BTreeSet<String> = held.union(&on).cloned().collect();
+            let mut actuated: BTreeSet<String> = held.union(&on).cloned().collect();
+            for element in &self.elements {
+                if let Element::Timer { tag, elapsed, .. } = element
+                    && !actuated.contains(tag)
+                {
+                    actuated.remove(elapsed);
+                }
+            }
             let mut groups = Groups::new(self.nets.len());
             for element in &self.elements {
                 if let Element::Contact { from, to, normally_open, by } = element
@@ -154,7 +226,7 @@ impl Netlist {
             let mut motors = BTreeMap::new();
             for element in &self.elements {
                 match element {
-                    Element::Load { from, to, tag } => {
+                    Element::Load { from, to, tag } | Element::Timer { from, to, tag, .. } => {
                         if let (Some(a), Some(b)) = (at(from), at(to))
                             && !a.is_empty() && !b.is_empty() && a != b
                         {
@@ -162,19 +234,27 @@ impl Netlist {
                         }
                     }
                     Element::Motor { tag, terminals } => {
-                        let phases: Vec<_> = terminals
-                            .iter()
-                            .filter_map(|pin| at(pin)?.first().copied())
-                            .collect();
-                        if let Ok(phases) = phases.try_into() {
-                            motors.insert(tag.clone(), phases);
-                        }
+                        let phases = terminals.each_ref().map(|pin| at(pin)?.first().copied());
+                        motors.extend(Run::direct(phases).map(|run| (tag.clone(), run)));
+                    }
+                    Element::OpenMotor { tag, starts, ends } => {
+                        let phase = |pin: &String| at(pin)?.first().copied();
+                        // Uma ponta solta fica num ponto só dela, fora dos índices das ligações.
+                        let mut alone = self.nets.len();
+                        let ends = ends.each_ref().map(|pin| {
+                            alone += 1;
+                            (phase(pin), self.net_of(pin).map_or(alone, |net| groups.find(net)))
+                        });
+                        let run = Run::open(starts.each_ref().map(phase), ends);
+                        motors.extend(run.map(|run| (tag.clone(), run)));
                     }
                     Element::Contact { .. } => {}
                 }
             }
             let stable = next == on;
-            state = State { actuated, potentials, motors, unstable: !stable };
+            state = State { actuated, potentials, motors, passing_short, unstable: !stable };
+            passing_short |= state.short_circuit();
+            state.passing_short = passing_short;
             if stable {
                 break;
             }

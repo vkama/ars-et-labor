@@ -54,6 +54,7 @@ quantity!(Volts, "tensão", &[("V", 1.), ("kV", 1e3)]);
 quantity!(Amperes, "corrente", &[("A", 1.), ("mA", 1e-3), ("kA", 1e3)]);
 quantity!(Meters, "comprimento", &[("m", 1.), ("km", 1e3), ("cm", 1e-2)]);
 quantity!(SquareMillimeters, "seção", &[("mm²", 1.), ("mm2", 1.)]);
+quantity!(Seconds, "tempo", &[("s", 1.), ("min", 60.)]);
 quantity!(Hertz, "frequência", &[("Hz", 1.)]);
 
 /// Fator entre 0 e 1: fator de potência, rendimento ou queda percentual.

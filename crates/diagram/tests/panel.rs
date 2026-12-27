@@ -2,7 +2,7 @@
 
 use ars_diagram::{
     calc::{self, Verdict},
-    netlist::{Element, Netlist},
+    netlist::{Connection, Element, Netlist, State},
     panel::Panel,
     report::Report,
     sheet, source,
@@ -109,9 +109,24 @@ fn limits_fail_when_exceeded() {
     assert_eq!(subjects, ["C1", "M1"]);
 }
 
+const STAR_DELTA: &str = "Motor;Circuito;Partida;Rendimento (%);Contator de rede (A);Contator triângulo (A);Contator estrela (A);Relé mínimo (A);Relé máximo (A);Disjuntor do comando (A);Tensão da bobina (V);Tensão em triângulo (V);Tempo em estrela (s)\nM2;C7;Estrela-triângulo;89;12;12;9;7;10;2;220;380;6\n";
+
+/// Uma partida direta e uma estrela-triângulo no mesmo quadro.
+fn both(star_delta: &str) -> Result<Report, Vec<String>> {
+    let circuits = format!("{CIRCUITS}C7;Compressor;Motor;ABC;10 cv;0,85;20;D;4;20\n");
+    Ok(Report::new(read(&[&PANEL.replace(";40", ";50"), &circuits, MOTORS, star_delta])?, "hoje"))
+}
+
 /// Estraga a partida e devolve as conferências que perceberam.
 fn sabotage(change: impl FnOnce(&mut Netlist)) -> Vec<String> {
-    let mut starter: Starter = example().starters.remove(0);
+    sabotaged(example().starters.remove(0), change)
+}
+
+fn sabotage_star_delta(change: impl FnOnce(&mut Netlist)) -> Vec<String> {
+    sabotaged(both(STAR_DELTA).unwrap().starters.remove(1), change)
+}
+
+fn sabotaged(mut starter: Starter, change: impl FnOnce(&mut Netlist)) -> Vec<String> {
     change(&mut starter.netlist);
     let checks = starter.verify().into_iter();
     checks.filter(|check| check.verdict == Verdict::Fail).map(|check| check.text).collect()
@@ -165,6 +180,93 @@ fn wiring_mistakes_are_caught() {
         }
     });
     assert!(found(&buzzer, "oscilação"), "{buzzer:?}");
+}
+
+#[test]
+fn star_delta_runs_in_star_and_then_in_delta() {
+    let report = both(STAR_DELTA).unwrap();
+    assert!(report.pending().iter().all(|check| check.verdict == Verdict::Unknown), "{:?}", report.pending());
+    let starter = &report.starters[1];
+    let star_delta = starter.star_delta.as_ref().unwrap();
+    // As etiquetas continuam de onde a primeira partida parou.
+    assert_eq!([&starter.tags.contactor, &star_delta.delta, &star_delta.star], ["KM2", "KM3", "KM4"]);
+    let mut held = starter.ready();
+    held.insert("S3".into());
+    let pressed = starter.netlist.settle(&held, &State::default());
+    held.remove("S3");
+    let star = starter.netlist.settle(&held, &pressed);
+    assert_eq!(star.motors["M2"].connection, Connection::Star);
+    held.insert(star_delta.elapsed.clone());
+    let delta = starter.netlist.settle(&held, &star);
+    assert_eq!(delta.motors["M2"].connection, Connection::Delta);
+    assert_eq!(delta.motors["M2"].phases, ["L1", "L2", "L3"]);
+    assert!(!delta.is_on("KM4") && delta.is_on("KM3"));
+}
+
+#[test]
+fn star_delta_currents_match_the_hand_calculation() {
+    let report = both(STAR_DELTA).unwrap();
+    // 7354,99 / (√3 · 380 · 0,85 · 0,89) = 14,772; dividido por √3 = 8,529; por 3 = 4,924.
+    near(report.results.circuits[3].current.0, 14.772);
+    let texts: Vec<_> = report.results.checks.iter().filter(|c| c.subject == "M2").map(|c| c.text.as_str()).collect();
+    assert!(texts.contains(&"Corrente ≤ contator triângulo em AC-3: 8,53 A ≤ 12 A"), "{texts:?}");
+    assert!(texts.contains(&"Corrente ≤ contator estrela em AC-3: 4,92 A ≤ 9 A"), "{texts:?}");
+    assert!(texts.contains(&"Corrente na faixa do relé térmico: 7 A ≤ 8,53 A ≤ 10 A"), "{texts:?}");
+}
+
+#[test]
+fn star_delta_needs_its_data_and_the_right_motor() {
+    // Motor 220/380 V em rede de 380 V queimaria em triângulo.
+    let report = both(&STAR_DELTA.replace(";380;6", ";220;6")).unwrap();
+    let failed: Vec<_> = report.pending().into_iter().filter(|c| c.verdict == Verdict::Fail).collect();
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0].text.contains("em triângulo"));
+    let problems = both(&STAR_DELTA.replace(";380;6", ";;")).unwrap_err().join("\n");
+    assert!(problems.contains("falta tensão em triângulo") && problems.contains("falta tempo em estrela"), "{problems}");
+    let problems = both(&STAR_DELTA.replace("Estrela-triângulo", "Soft starter")).unwrap_err().join("\n");
+    assert!(problems.contains("\"Soft starter\" não é direta nem estrela-triângulo"), "{problems}");
+}
+
+#[test]
+fn star_delta_mistakes_are_caught() {
+    let caught = |text: &str, change: &dyn Fn(&mut Netlist)| {
+        let failures = sabotage_star_delta(change);
+        assert!(failures.iter().any(|f| f.contains(text)), "{text}: {failures:?}");
+    };
+    assert!(sabotage_star_delta(|_| {}).is_empty());
+    // Sem intertravamento, um contator estrela preso leva ao curto.
+    caught("preso fechado", &|list| rewire(list, "KM3:A1", "7"));
+    // Uma ponta trocada em triângulo deixa um enrolamento com a mesma fase dos dois lados.
+    caught("de estrela para triângulo", &|list| {
+        rewire(list, "KM3:2", "U2");
+        rewire(list, "KM3:4", "W2");
+    });
+    // A estrela sem um dos polos.
+    caught("em estrela", &|list| rewire(list, "KM4:5", "PE"));
+    // O contator de rede sem retenção cai na troca.
+    caught("de estrela para triângulo", &|list| rewire(list, "KM2:24", "PE"));
+    // Triângulo e estrela comandados juntos.
+    caught("nunca fecham juntos", &|list| {
+        rewire(list, "KM3:A1", "4");
+        rewire(list, "KM4:A1", "4");
+    });
+}
+
+#[test]
+fn star_delta_drawing_is_read_back() {
+    let report = both(STAR_DELTA).unwrap();
+    let starter = &report.starters[1];
+    let (power, control) = (starter.draw_power(None, 5), starter.draw_control(None, 4, &[]));
+    assert_eq!(sheet::compare(&starter.netlist, &[&power, &control]), [""; 0]);
+    for (sheet, other) in [(&power, &control), (&control, &power)] {
+        for (i, item) in sheet.items.iter().enumerate() {
+            if matches!(item.part, Some(sheet::Part::Net(_))) && matches!(item.shape, sheet::Shape::Line { .. }) {
+                let mut broken = sheet.clone();
+                broken.items.remove(i);
+                assert!(!sheet::compare(&starter.netlist, &[&broken, other]).is_empty(), "fio {i} de {}", sheet.title);
+            }
+        }
+    }
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! junto a fórmula, a substituição, as hipóteses e a célula de onde veio cada dado.
 
 use crate::{
-    panel::{Circuit, Panel, Phases},
+    panel::{Circuit, Motor, Panel, Phases, Start},
     source::Traced,
     units::*,
 };
@@ -133,11 +133,27 @@ pub const ASSUMPTIONS: &[&str] = &[
     "Regime permanente, tensões equilibradas e valor nominal; harmônicas não entram na conta.",
     "Fator de potência indutivo. Total com todas as cargas ligadas ao mesmo tempo, sem fator de demanda.",
     "Queda de tensão com cobre a 70 °C (ρ = 0,0206 Ω·mm²/m), do quadro à carga, sem a reatância do cabo.",
+    "Estrela-triângulo: a corrente na estrela é a de regime dividida por 3, com a mesma impedância do motor nas duas ligações.",
+    "Na estrela-triângulo, o cabo e a queda valem até a chave; os seis condutores entre ela e o motor não foram dimensionados.",
     "Corrente de partida, curto-circuito, seletividade, agrupamento e temperatura ambiente não foram verificados.",
 ];
 
 fn efficiency(circuit: &Circuit) -> Ratio {
     circuit.motor.as_ref().map_or(Ratio(1.), |motor| motor.efficiency.value)
+}
+
+/// Corrente que passa pelo relé térmico. Na estrela-triângulo ele fica em série com o enrolamento.
+pub fn relay_current(motor: &Motor, line: Amperes) -> Amperes {
+    match motor.start {
+        Start::Direct => line,
+        Start::StarDelta(_) => Amperes(line.0 / 3f64.sqrt()),
+    }
+}
+
+/// Corrente de linha com o motor em estrela: tensão √3 vezes menor no enrolamento, e corrente de
+/// linha igual à do enrolamento em vez de √3 vezes maior.
+pub fn star_current(line: Amperes) -> Amperes {
+    Amperes(line.0 / 3.)
 }
 
 /// Potência elétrica absorvida; no motor, a do eixo dividida pelo rendimento.
@@ -273,17 +289,45 @@ pub fn run(panel: &Panel) -> Results {
             drop_ratio <= panel.max_drop.value,
         ));
         if let Some(motor) = motor {
-            let shown = number(current.0, 2);
+            let inside = relay_current(motor, current);
+            let shown = number(inside.0, 2);
             let (low, high) = (motor.relay_min.value, motor.relay_max.value);
-            checks.push(Check::new(
-                &motor.tag,
-                format!("Corrente ≤ contator em AC-3: {shown} A ≤ {}", motor.contactor.value.show()),
-                current <= motor.contactor.value,
-            ));
+            let mut limit = |name: &str, current: Amperes, limit: Amperes| {
+                let text = format!("{name}: {} A ≤ {}", number(current.0, 2), limit.show());
+                checks.push(Check::new(&motor.tag, text, current <= limit));
+            };
+            match &motor.start {
+                Start::Direct => limit("Corrente ≤ contator em AC-3", current, motor.contactor.value),
+                Start::StarDelta(data) => {
+                    let star = star_current(current);
+                    limit("Corrente ≤ contator de rede em AC-3", inside, motor.contactor.value);
+                    limit("Corrente ≤ contator triângulo em AC-3", inside, data.delta_contactor.value);
+                    limit("Corrente ≤ contator estrela em AC-3", star, data.star_contactor.value);
+                    checks.push(Check::new(
+                        &motor.tag,
+                        format!("Tensão do motor em triângulo é a da rede: {} e {}", data.delta_voltage.value.show(), voltage.show()),
+                        (data.delta_voltage.value / voltage - 1.).abs() < 0.02,
+                    ));
+                    let from = |value: Amperes| vec![("Ib", format!("{} A", number(value.0, 2)), format!("corrente de projeto de {}", circuit.tag))];
+                    for (title, formula, by, result) in [
+                        ("Corrente em triângulo", "I = Ib / √3", "√3", inside),
+                        ("Corrente em estrela", "I = Ib / 3", "3", star),
+                    ] {
+                        calculations.push(Calculation {
+                            subject: motor.tag.clone(),
+                            title,
+                            formula,
+                            substitution: format!("{} / {by}", number(current.0, 2)),
+                            result: format!("{} A", number(result.0, 2)),
+                            inputs: from(current),
+                        });
+                    }
+                }
+            }
             checks.push(Check::new(
                 &motor.tag,
                 format!("Corrente na faixa do relé térmico: {} ≤ {shown} A ≤ {}", low.show(), high.show()),
-                low <= current && current <= high,
+                low <= inside && inside <= high,
             ));
             // O comando sai de uma fase e do neutro.
             let control = panel.phase_voltage();

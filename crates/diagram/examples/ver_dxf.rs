@@ -60,8 +60,11 @@ fn draw(out: &mut String, entity: &Entity, (dx, dy): (f64, f64)) {
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let drawing = Drawing::load_file(args.next().context("diga o DXF")?)?;
-    let width = 1605.;
-    let mut out = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {width} 210\" width=\"{width}\" height=\"210\" font-family=\"Arial\"><rect width=\"100%\" height=\"100%\" fill=\"#fff\"/>");
+    let target = args.next().context("diga a imagem")?;
+    // Três folhas por imagem, a partir da que for pedida.
+    let first: f32 = args.next().map_or(Ok(1.), |page| page.parse())?;
+    let (left, width) = ((first - 1.) * 327., 951.);
+    let mut out = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{left} 0 {width} 210\" width=\"{width}\" height=\"210\" font-family=\"Arial\"><rect x=\"{left}\" width=\"100%\" height=\"100%\" fill=\"#fff\"/>");
     for entity in drawing.entities() {
         match &entity.specific {
             EntityType::Insert(insert) => {
@@ -78,10 +81,9 @@ fn main() -> Result<()> {
     let mut fonts = usvg::fontdb::Database::new();
     fonts.load_system_fonts();
     let tree = usvg::Tree::from_str(&out, &usvg::Options { fontdb: Arc::new(fonts), ..Default::default() })?;
-    // Só as três primeiras folhas, para caber na imagem.
     let scale = 4.;
-    let mut image = tiny_skia::Pixmap::new((954. * scale) as u32, (210. * scale) as u32).context("imagem")?;
+    let mut image = tiny_skia::Pixmap::new((width * scale) as u32, (210. * scale) as u32).context("imagem")?;
     resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut image.as_mut());
-    image.save_png(args.next().context("diga a imagem")?)?;
+    image.save_png(target)?;
     Ok(())
 }

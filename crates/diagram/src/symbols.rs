@@ -107,3 +107,22 @@ pub fn conductors(sheet: &mut Sheet, x: f32, y: f32, count: usize) {
         sheet.line(THIN, &[P(x - 1.6, y + 0.9), P(x + 1.6, y - 0.9)]);
     }
 }
+
+/// Contato que espera o relé de tempo: a lâmina presa a um arco, à esquerda.
+pub fn delay_mark(sheet: &mut Sheet, x: f32, y: f32, normally_open: bool) {
+    let middle = y + 6.8;
+    let blade = if normally_open { x - 1.4 } else { x + 1. };
+    for dy in [-0.45, 0.45] {
+        sheet.line(0.2, &[P(x - 5.4, middle + dy), P(blade, middle + dy)]);
+    }
+    sheet.arc(THIN, P(x - 3.6, middle), 1.9, 110., 250.);
+}
+
+/// Bobina de relé de tempo com retardo ao energizar: a caixa com "x" ao lado da bobina.
+pub fn timer_coil(sheet: &mut Sheet, x: f32, y: f32) {
+    coil(sheet, x, y);
+    let (left, right, top, bottom) = (x - 8.6, x - 5., y + 4.2, y + 9.8);
+    sheet.rect(STRONG, P(left, top), P(right, bottom));
+    sheet.line(THIN, &[P(left, top), P(right, bottom)]);
+    sheet.line(THIN, &[P(left, bottom), P(right, top)]);
+}
