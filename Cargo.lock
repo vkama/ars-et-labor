@@ -337,7 +337,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "ars-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bzip2 0.6.1",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "ars-et-labor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "ars-core",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "ars-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "ars-core",
